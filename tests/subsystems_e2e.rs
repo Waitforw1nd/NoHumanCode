@@ -524,6 +524,9 @@ async fn chat_session_continues_cleanly_after_interruption_or_cancellation() {
     let ctx1 = engine.store.run_context(&run.id).unwrap();
     let turn2 = engine
         .send_chat_turn(SendChatTurn {
+            write_scopes: None,
+            allow_commands: None,
+            role: None,
             session_id: ctx1.session.id,
             agent_id: ctx1.tasks[0].agent_id.clone(),
             expected_last_turn_id: ctx1.latest_turn.id,
@@ -568,6 +571,9 @@ async fn chat_session_continues_cleanly_after_interruption_or_cancellation() {
     let ctx2 = engine.store.run_context(&run.id).unwrap();
     let turn3 = engine
         .send_chat_turn(SendChatTurn {
+            write_scopes: None,
+            allow_commands: None,
+            role: None,
             session_id: ctx2.session.id,
             agent_id: ctx2.tasks[0].agent_id.clone(),
             expected_last_turn_id: ctx2.latest_turn.id,
@@ -978,7 +984,7 @@ async fn chat_turn_syncs_updated_route_model_recovers_todos_and_lists_checkpoint
     // Turn 1 runs on initial model "test-coder", writes todos + step1.txt
     let run = engine
         .start_in_project(StartInProject {
-            project_id,
+            project_id: project_id.clone(),
             expected_config_revision: 2,
             request: RunRequest {
                 title: "Session todo, model switch, and checkpoints".into(),
@@ -1036,8 +1042,11 @@ async fn chat_turn_syncs_updated_route_model_recovers_todos_and_lists_checkpoint
         .unwrap();
 
     // Update route "default" model in settings (simulating `/model upgraded-coder-v2`)
+    engine
+        .change_workbench_model(&project_id, "default", "upgraded-coder-v2")
+        .await
+        .unwrap();
     let mut settings = engine.store.settings().unwrap().unwrap();
-    settings.routes[0].model = "upgraded-coder-v2".into();
     settings.routes[0].max_tokens = 8192;
     engine.store.save_settings(&settings).unwrap();
 
@@ -1048,6 +1057,9 @@ async fn chat_turn_syncs_updated_route_model_recovers_todos_and_lists_checkpoint
     let ctx = engine.store.run_context(&run.id).unwrap();
     let turn2 = engine
         .send_chat_turn(SendChatTurn {
+            write_scopes: None,
+            allow_commands: None,
+            role: None,
             session_id: ctx.session.id,
             agent_id: ctx.tasks[0].agent_id.clone(),
             expected_last_turn_id: ctx.latest_turn.id,
@@ -1116,5 +1128,190 @@ async fn chat_turn_syncs_updated_route_model_recovers_todos_and_lists_checkpoint
     assert_eq!(listed[1].checkpoint_id, cp1.checkpoint.checkpoint_id);
     assert_eq!(listed[1].task_id, task1_id);
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn implicit_http_turns_restore_typed_modes_and_legacy_authority() {
+    use coda::workbench_access::WorkbenchMode;
+    let (url, server) = start_mock_llm("missing_usage").await;
+    let temp = tempfile::tempdir().unwrap();
+    let (engine, pid) =
+        setup_engine_with_project(&temp.path().join("data"), &temp.path().join("ws"), &url).await;
+    let snap = engine.project_config(&pid).unwrap();
+    let run = engine
+        .start_in_project(StartInProject {
+            project_id: pid,
+            expected_config_revision: snap.revision,
+            request: RunRequest {
+                title: "legacy restricted session".into(),
+                kind: SessionKind::Chat,
+                tasks: vec![TaskSpec {
+                    name: "custom".into(),
+                    role: "read-only planner".into(),
+                    route_id: "default".into(),
+                    prompt: "initial".into(),
+                    depends_on: vec![],
+                    tools: true,
+                    write_scopes: vec!["src".into(), "AGENTS.md".into()],
+                    allow_commands: false,
+                    max_rounds: 2,
+                }],
+            },
+            idempotency_key: "typed-initial".into(),
+        })
+        .await
+        .unwrap();
+    async fn settled(engine: &Engine) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine.is_busy() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    for (idx, mode, expected_role, expected_scopes) in [
+        (0, None, "read-only planner", vec!["src", "AGENTS.md"]),
+        (
+            1,
+            Some(WorkbenchMode::Review { resume_plan: false }),
+            "read-only reviewer",
+            vec![],
+        ),
+        (2, None, "read-only planner", vec!["src", "AGENTS.md"]),
+        (3, Some(WorkbenchMode::Plan), "read-only planner", vec![]),
+        (
+            4,
+            Some(WorkbenchMode::Review { resume_plan: true }),
+            "read-only reviewer",
+            vec![],
+        ),
+        (5, None, "read-only planner", vec![]),
+        (
+            6,
+            Some(WorkbenchMode::Act),
+            "read-only planner",
+            vec!["src", "AGENTS.md"],
+        ),
+        (
+            7,
+            Some(WorkbenchMode::Init),
+            "project instructions author",
+            vec!["AGENTS.md"],
+        ),
+        (8, None, "read-only planner", vec!["src", "AGENTS.md"]),
+    ] {
+        settled(&engine).await;
+        let ctx = engine.store.run_context(&run.id).unwrap();
+        let command = SendChatTurn {
+            session_id: ctx.session.id,
+            agent_id: ctx.tasks[0].agent_id.clone(),
+            expected_last_turn_id: ctx.latest_turn.id,
+            role: None,
+            write_scopes: None,
+            allow_commands: None,
+            message: format!("step {idx}"),
+            idempotency_key: format!("typed-step-{idx}"),
+        };
+        let receipt = match mode {
+            Some(mode) => engine
+                .send_chat_turn_in_mode(command, Some(mode))
+                .await
+                .unwrap_or_else(|error| panic!("step {idx}: {error}")),
+            None => engine.send_chat_turn(command).await.unwrap(),
+        };
+        let task = engine.store.task(&receipt.task.legacy_task_id).unwrap();
+        assert_eq!(task.spec.role, expected_role, "step {idx}");
+        assert_eq!(task.spec.write_scopes, expected_scopes, "step {idx}");
+        assert!(!task.spec.allow_commands);
+    }
+    settled(&engine).await;
+    // Match the REPL's /review append after a user changes or revokes the route
+    // while their chat stays open. A blocked review must leave the predecessor intact.
+    use coda::network_authorization::{AuthorizationState, ConfirmRequest};
+    let ctx = engine.store.run_context(&run.id).unwrap();
+    let subject = NetworkSubject {
+        kind: NetworkSubjectKind::Route,
+        id: "default".into(),
+        project_id: Some(ctx.project.id.clone()),
+    };
+    let grant = engine.store.review_network_grant(&subject).unwrap();
+    let mut settings = engine.store.settings().unwrap().unwrap();
+    settings.routes[0].model = "different-model".into();
+    engine.store.save_settings(&settings).unwrap();
+    let preview = engine.network_preview(subject.clone()).await.unwrap();
+    let command = |key: &str| SendChatTurn {
+        session_id: ctx.session.id.clone(),
+        agent_id: ctx.tasks[0].agent_id.clone(),
+        expected_last_turn_id: ctx.latest_turn.id.clone(),
+        message: "review changes".into(),
+        idempotency_key: key.into(),
+        write_scopes: None,
+        allow_commands: None,
+        role: None,
+    };
+    assert!(
+        engine
+            .send_chat_turn_in_mode(
+                command("review-after-stale"),
+                Some(WorkbenchMode::Review { resume_plan: false })
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        engine
+            .network_authorization(&grant.authorization_id)
+            .unwrap()
+            .state,
+        AuthorizationState::Stale
+    );
+    let confirmed = engine
+        .network_confirm(
+            subject.clone(),
+            ConfirmRequest {
+                config_revision: preview.config_revision,
+                credential_revision: preview.credential_revision,
+                binding_digest: preview.binding_digest,
+                purposes: preview.purposes,
+            },
+            "reconfirm-old-chat-route",
+        )
+        .await
+        .unwrap()
+        .authorization;
+    let revoked = engine
+        .network_revoke(&confirmed.authorization_id)
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .send_chat_turn_in_mode(
+                command("review-after-revocation"),
+                Some(WorkbenchMode::Review { resume_plan: false })
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        engine
+            .network_authorization(&revoked.authorization_id)
+            .unwrap(),
+        revoked
+    );
+    assert!(
+        engine
+            .network_preview(subject)
+            .await
+            .unwrap()
+            .authorization
+            .is_none()
+    );
+    assert_eq!(
+        engine.store.run_context(&run.id).unwrap().latest_turn.id,
+        ctx.latest_turn.id
+    );
+    engine.shutdown(Duration::from_secs(5)).await;
     server.abort();
 }

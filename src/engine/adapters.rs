@@ -143,6 +143,25 @@ impl CredentialSource for CliCredentialSource<'_> {
                 cancel,
             )
             .await?;
+        let mcp_bytes = input
+            .tools
+            .iter()
+            .filter(|t| {
+                t["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("mcp__"))
+            })
+            .map(|t| t.to_string().len())
+            .sum::<usize>();
+        // Store measurements only: schema text and credentials are not needed by /context.
+        self.0.store.event(
+            &task.id,
+            "unknown:context_sample",
+            json!({
+                "prompt_tokens":resp.result.1["prompt_tokens"].as_u64(),
+                "mcp_schema_tokens_est":mcp_bytes.div_ceil(4)
+            }),
+        )?;
         Ok(CompletionTurnResult {
             message: resp.result.0,
             usage: resp.result.1,
@@ -152,6 +171,46 @@ impl CredentialSource for CliCredentialSource<'_> {
 
 struct CliPreparedMcp {
     targets: HashMap<String, crate::mcp::ToolTarget>,
+}
+
+impl Engine {
+    /// Inspect advertised local definitions without starting MCP servers.
+    pub fn context_builtin_tools(&self, task: &Task) -> Result<Vec<Value>> {
+        let mut available = self.tool_runtime.definitions(task)?;
+        if self.tool_calls.computer_enabled(task) {
+            let writable = self
+                .composition
+                .computer
+                .save_enabled_for(Path::new(&task.workspace))
+                && available
+                    .iter()
+                    .any(|t| t["function"]["name"] == "write_file");
+            available.extend(
+                crate::computer::definitions()
+                    .into_iter()
+                    .filter(|t| writable || t["function"]["name"] != "computer_save_as"),
+            );
+        }
+        if task.spec.tools
+            && self
+                .plugin_status(crate::plugin_management::BUILTIN_FILES_ID)
+                .is_ok_and(|s| s.desired.enabled && s.runtime.admission_open)
+        {
+            available.push(crate::workspace::exploration_definition());
+            available.push(crate::workspace::parallel_exploration_definition());
+            for tool in crate::workspace::definitions(task) {
+                if let Some(name) = tool["function"]["name"].as_str()
+                    && matches!(name, "git_status" | "todo_write" | "todo_read")
+                    && !available
+                        .iter()
+                        .any(|existing| existing["function"]["name"] == name)
+                {
+                    available.push(tool);
+                }
+            }
+        }
+        Ok(available)
+    }
 }
 
 pub(crate) struct CliToolExecutor<'a>(pub(crate) &'a Engine);
@@ -176,46 +235,14 @@ impl ToolExecutor for CliToolExecutor<'_> {
         announced_logins: &mut HashSet<String>,
         cancel: &CancellationToken,
     ) -> Result<PreparedTools> {
-        let mut available = self.0.tool_runtime.definitions(task)?;
         if self.0.tool_calls.computer_enabled(task) {
             self.0
                 .composition
                 .projects
                 .validate_task(task, true, false)?;
-            let writable = self
-                .0
-                .composition
-                .computer
-                .save_enabled_for(Path::new(&task.workspace))
-                && available
-                    .iter()
-                    .any(|t| t["function"]["name"] == "write_file");
-            available.extend(
-                crate::computer::definitions()
-                    .into_iter()
-                    .filter(|t| writable || t["function"]["name"] != "computer_save_as"),
-            );
         }
+        let mut available = self.0.context_builtin_tools(task)?;
         let mut mcp_targets = HashMap::new();
-        if task.spec.tools
-            && self
-                .0
-                .plugin_status(crate::plugin_management::BUILTIN_FILES_ID)
-                .is_ok_and(|s| s.desired.enabled && s.runtime.admission_open)
-        {
-            available.push(crate::workspace::exploration_definition());
-            available.push(crate::workspace::parallel_exploration_definition());
-            for tool in crate::workspace::definitions(task) {
-                if let Some(name) = tool["function"]["name"].as_str()
-                    && matches!(name, "git_status" | "todo_write" | "todo_read")
-                    && !available
-                        .iter()
-                        .any(|existing| existing["function"]["name"] == name)
-                {
-                    available.push(tool);
-                }
-            }
-        }
         if task.spec.tools
             && task.spec.allow_commands
             && self

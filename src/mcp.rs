@@ -2,6 +2,11 @@
 
 mod http;
 mod http_registry;
+mod inspection;
+pub use inspection::{
+    WorkspaceServers, inspect_workspace_credentials, inspect_workspace_servers,
+    probe_workspace_servers,
+};
 pub mod oauth;
 pub(crate) use http_registry::bearer_env_names;
 

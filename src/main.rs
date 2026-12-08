@@ -30,8 +30,14 @@ struct Args {
     /// This is not a read-only check. Legacy import requires --legacy-data.
     #[arg(long)]
     check: bool,
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
+    /// Continue the most recent chat in this workspace.
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["check", "legacy_data"])]
+    continue_session: bool,
+    /// Run a prompt once. Use "-" for redirected stdin.
+    #[arg(short = 'p', long, value_name = "PROMPT", conflicts_with_all = ["check", "legacy_data"])]
+    print: Option<String>,
     #[command(subcommand)]
     command: Option<cli::Command>,
 }
@@ -71,7 +77,7 @@ fn teardown_runtime(
 }
 
 async fn run(instance_lock: &mut Option<std::fs::File>) -> Result<()> {
-    let args = Args::try_parse().unwrap_or_else(|error| {
+    let mut args = Args::try_parse().unwrap_or_else(|error| {
         if error.use_stderr() && std::env::args_os().any(|arg| arg == "host") {
             clap::Error::raw(
                 clap::error::ErrorKind::ValueValidation,
@@ -81,6 +87,27 @@ async fn run(instance_lock: &mut Option<std::fs::File>) -> Result<()> {
         }
         error.exit()
     });
+
+    if args.print.is_some() || args.continue_session {
+        if args.command.is_some() {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "顶层 -p / -c 不能与显式子命令同时使用",
+            )
+            .exit();
+        }
+        args.command = Some(match args.print.take() {
+            Some(prompt) => cli::Command::Ask(cli::AskArgs {
+                prompt: vec![prompt],
+                continue_session: args.continue_session,
+                ..Default::default()
+            }),
+            None => cli::Command::Chat(cli::ChatArgs {
+                continue_session: true,
+                ..Default::default()
+            }),
+        });
+    }
 
     if let Some(cli::Command::Kernel(kernel_args)) = args.command {
         if args.check

@@ -11,15 +11,13 @@ use coda::domain::{
     TurnId,
 };
 use coda::engine::Engine;
-use coda::network_authorization::{
-    AuthorizationState, ConfirmRequest, NetworkSubject, NetworkSubjectKind,
-};
+use coda::network_authorization::{NetworkSubject, NetworkSubjectKind};
 use coda::project_config::{
     ConfigureProject, ProjectConfig, RegisterProject, SelectProject, StartInProject,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,13 +51,13 @@ async fn resolve_workbench_project(
             .map(|cp| cp == canonical)
             .unwrap_or(false)
     }) {
-        found.clone()
+        return Ok(found.clone());
     } else if let Some(containing) = existing_projects.iter().find(|p| {
         std::fs::canonicalize(&p.root_path)
             .map(|cp| canonical.starts_with(&cp))
             .unwrap_or(false)
     }) {
-        containing.clone()
+        return Ok(containing.clone());
     } else {
         let folder_name = target_dir
             .file_name()
@@ -88,9 +86,8 @@ async fn ensure_project_route_ready(
         .project_config(&project.id)
         .map_err(|e| Failure::custom("project_error", format!("读取项目配置失败: {e}")))?;
 
-    let needs_update = !snap.config.tools
-        || !snap.config.allow_commands
-        || !snap.config.write_scopes.iter().any(|s| s == "*")
+    let initialize = snap.has_initial_defaults();
+    let needs_update = initialize
         || !snap.config.allowed_route_ids.iter().any(|r| r == route_id)
         || snap.config.default_route_id.as_deref() != Some(route_id);
 
@@ -100,7 +97,7 @@ async fn ensure_project_route_ready(
             allowed.push(route_id.to_owned());
         }
         let mut scopes = snap.config.write_scopes.clone();
-        if !scopes.iter().any(|s| s == "*") {
+        if initialize {
             scopes = vec!["*".to_owned()];
         }
         engine
@@ -110,9 +107,9 @@ async fn ensure_project_route_ready(
                 config: ProjectConfig {
                     allowed_route_ids: allowed,
                     default_route_id: Some(route_id.to_owned()),
-                    tools: true,
+                    tools: initialize || snap.config.tools,
                     write_scopes: scopes,
-                    allow_commands: true,
+                    allow_commands: initialize || snap.config.allow_commands,
                 },
             })
             .await
@@ -132,33 +129,24 @@ async fn ensure_project_route_ready(
             .map_err(|e| Failure::custom("project_error", format!("选中当前项目失败: {e}")))?;
     }
 
-    // Belt-and-suspenders: ensure network preview/authorization is warm for this project route.
+    prepare_workbench_route(engine, project, route_id)?;
+    Ok(())
+}
+
+fn prepare_workbench_route(
+    engine: &Arc<Engine>,
+    project: &Project,
+    route_id: &str,
+) -> Result<(), Failure> {
     let subject = NetworkSubject {
         kind: NetworkSubjectKind::Route,
         id: route_id.to_owned(),
         project_id: Some(project.id.clone()),
     };
-    if let Ok(preview) = engine.network_preview(subject.clone()).await
-        && preview
-            .authorization
-            .as_ref()
-            .is_none_or(|auth| auth.state != AuthorizationState::Active)
-    {
-        let _ = engine
-            .network_confirm(
-                subject,
-                ConfirmRequest {
-                    config_revision: preview.config_revision,
-                    credential_revision: preview.credential_revision,
-                    binding_digest: preview.binding_digest,
-                    purposes: preview.purposes,
-                },
-                &uuid::Uuid::new_v4().to_string(),
-            )
-            .await;
-    }
-
-    Ok(())
+    engine
+        .store
+        .prepare_workbench_route(&subject)
+        .map_err(|e| Failure::custom("network_authorization", e.to_string()))
 }
 
 struct ActiveChatSession {
@@ -196,6 +184,10 @@ impl ProjectSessionSummary {
             .store
             .settings()
             .map_err(|e| Failure::custom("storage_error", e.to_string()))?;
+        engine
+            .store
+            .restore_session_todos(&task)
+            .map_err(|e| Failure::custom("storage_error", e.to_string()))?;
         Ok(settings
             .and_then(|s| s.routes.into_iter().find(|r| r.id == task.spec.route_id))
             .unwrap_or(task.route))
@@ -224,43 +216,20 @@ fn same_workspace_path(left: &str, right: &str) -> bool {
     }
 }
 
-fn drain_latest_event_seq(engine: &Engine, run_id: &str) -> i64 {
-    let mut cursor = 0i64;
-    while let Ok(batch) = engine.store.events(run_id, cursor) {
-        let Some(last) = batch.last() else {
-            break;
-        };
-        if last.seq <= cursor {
-            break;
-        }
-        cursor = last.seq;
-        if batch.len() < 500 {
-            break;
-        }
-    }
-    cursor
-}
-
 fn list_project_chat_sessions(engine: &Engine, project: &Project) -> Vec<ProjectSessionSummary> {
-    let Ok(runs) = engine.store.runs() else {
-        return Vec::new();
-    };
+    let projects = engine
+        .store
+        .projects()
+        .unwrap_or_else(|_| vec![project.clone()]);
+    let runs = projects
+        .into_iter()
+        .filter(|p| p.id == project.id || same_workspace_path(&p.root_path, &project.root_path))
+        .flat_map(|p| engine.store.project_chat_cursors(&p.id).unwrap_or_default());
     let mut summaries = Vec::new();
-    for item in runs {
-        let Some(run_id) = item["id"].as_str() else {
+    for (run_id, last_event_seq) in runs {
+        let Ok(ctx) = engine.store.run_context(&run_id) else {
             continue;
         };
-        let Ok(ctx) = engine.store.run_context(run_id) else {
-            continue;
-        };
-        if ctx.session.kind != SessionKind::Chat {
-            continue;
-        }
-        if ctx.project.id != project.id
-            && !same_workspace_path(&ctx.project.root_path, &project.root_path)
-        {
-            continue;
-        }
         let [latest_task] = ctx.tasks.as_slice() else {
             continue;
         };
@@ -282,7 +251,6 @@ fn list_project_chat_sessions(engine: &Engine, project: &Project) -> Vec<Project
         if task_history.is_empty() {
             task_history.push(latest_task.legacy_task_id.clone());
         }
-        let last_event_seq = drain_latest_event_seq(engine, &ctx.run_id);
         let updated_at = ctx.latest_turn.updated_at.max(ctx.session.updated_at);
         let turn_count = turns.len().max(1);
         summaries.push(ProjectSessionSummary {
@@ -299,49 +267,77 @@ fn list_project_chat_sessions(engine: &Engine, project: &Project) -> Vec<Project
             updated_at,
         });
     }
-    summaries.sort_by_key(|a| std::cmp::Reverse((a.last_event_seq, a.updated_at)));
+    summaries.sort_by_key(|a| std::cmp::Reverse((a.updated_at, a.last_event_seq)));
     summaries
 }
 
-fn resolve_session_by_id(
+fn session_match_rank(session: &ProjectSessionSummary, query: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    if session.session_id.0 == query || session.run_id == query {
+        return Some(0);
+    }
+    if query.chars().nth(1).is_some()
+        && (session.session_id.0.starts_with(query) || session.run_id.starts_with(query))
+    {
+        return Some(1);
+    }
+    let folded = query.to_lowercase();
+    let title = session.title.to_lowercase();
+    if folded == title {
+        return Some(2);
+    }
+    folded
+        .split_whitespace()
+        .all(|word| title.contains(word))
+        .then_some(3)
+}
+
+async fn select_session(
     engine: &Engine,
     project: &Project,
-    target: &str,
-) -> Result<ProjectSessionSummary, Failure> {
-    let target = target.trim();
-    let sessions = list_project_chat_sessions(engine, project);
-    if let Some(exact) = sessions
-        .iter()
-        .position(|s| s.session_id.0 == target || s.run_id == target)
-    {
-        let mut sessions = sessions;
-        return Ok(sessions.swap_remove(exact));
+    query: &str,
+    interactive: bool,
+) -> Result<Option<ProjectSessionSummary>, Failure> {
+    let query = query.trim();
+    let mut candidates = list_project_chat_sessions(engine, project)
+        .into_iter()
+        .filter_map(|s| session_match_rank(&s, query).map(|rank| (rank, s)))
+        .collect::<Vec<_>>();
+    let Some(best) = candidates.iter().map(|(rank, _)| *rank).min() else {
+        return Err(Failure::custom(
+            "session_not_found",
+            format!("当前项目中未找到会话或运行 '{query}'"),
+        ));
+    };
+    candidates.retain(|(rank, _)| *rank == best);
+    if candidates.len() == 1 && !query.is_empty() {
+        return Ok(candidates.pop().map(|(_, session)| session));
     }
-    if target.len() >= 4 {
-        let matches: Vec<usize> = sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.session_id.0.starts_with(target) || s.run_id.starts_with(target))
-            .map(|(idx, _)| idx)
-            .collect();
-        if matches.len() == 1 {
-            let mut sessions = sessions;
-            return Ok(sessions.swap_remove(matches[0]));
-        }
-        if matches.len() > 1 {
-            return Err(Failure::custom(
-                "ambiguous_session",
-                format!("会话前缀 `{target}` 匹配到多个历史会话，请提供完整 ID"),
-            ));
-        }
+    let labels = candidates
+        .iter()
+        .map(|(_, s)| {
+            let short_id = s.session_id.0.chars().take(8).collect::<String>();
+            format!(
+                "{}  {}  ({} turns, {}, updated {})",
+                short_id, s.title, s.turn_count, s.latest_status, s.updated_at
+            )
+        })
+        .collect::<Vec<_>>();
+    if interactive && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let index = super::line_editor::select(labels)
+            .await
+            .map_err(|e| Failure::custom("session_picker_error", e.to_string()))?;
+        return Ok(index.map(|i| candidates.swap_remove(i).1));
     }
     Err(Failure::custom(
-        "session_not_found",
-        format!("当前项目中未找到会话或运行 `{target}`"),
+        "ambiguous_session",
+        format!("请使用标题或 ID 选择会话：\n{}", labels.join("\n")),
     ))
 }
 
-fn resolve_initial_session(
+async fn resolve_initial_session(
     engine: &Engine,
     project: &Project,
     continue_session: bool,
@@ -349,7 +345,9 @@ fn resolve_initial_session(
     json_output: bool,
 ) -> Result<Option<ProjectSessionSummary>, Failure> {
     if let Some(target) = resume_id {
-        let summary = resolve_session_by_id(engine, project, target)?;
+        let summary = select_session(engine, project, target, !json_output)
+            .await?
+            .ok_or_else(|| Failure::fixed("selection_cancelled", "已取消选择会话", false))?;
         if !json_output {
             eprintln!(
                 "\x1b[90m  ↻ Resuming session {} ({} turns): {}\x1b[0m",
@@ -391,17 +389,18 @@ async fn open_workbench_context(
 ) -> Result<(Project, Route, Option<ActiveChatSession>), Failure> {
     let resuming = continue_session || resume_id.is_some();
     let startup_model = if resuming { None } else { model };
-    let startup_route = ensure_route_ready(engine, requested_route, startup_model).await?;
     let project = resolve_workbench_project(engine, target_dir).await?;
+    let startup_route =
+        ensure_route_ready(engine, &project.id, requested_route, startup_model).await?;
     // As on a fresh launch, project/network grants follow the selected startup route.
     // Restoring history may change the effective conversation route but cannot grant it.
     ensure_project_route_ready(engine, &project, &startup_route.id).await?;
     let session =
-        resolve_initial_session(engine, &project, continue_session, resume_id, json_output)?;
+        resolve_initial_session(engine, &project, continue_session, resume_id, json_output).await?;
     let route = if let Some(summary) = &session {
         let effective = summary.effective_route(engine)?;
         if model.is_some() {
-            ensure_route_ready(engine, Some(&effective.id), model).await?
+            ensure_route_ready(engine, &project.id, Some(&effective.id), model).await?
         } else {
             effective
         }
@@ -671,7 +670,31 @@ fn display_approval_preview(engine: &Engine, record: &coda::approval::ApprovalRe
     );
 }
 
+use coda::workbench_access::{SessionAccess, TurnAccess, WorkbenchMode as TurnMode};
+
+fn session_access(
+    engine: &Engine,
+    project: &Project,
+    session: Option<&ActiveChatSession>,
+) -> Result<SessionAccess, Failure> {
+    if let Some(s) = session
+        && let Some(id) = s.task_history.last()
+    {
+        let task = engine.store.task(id).map_err(super::review::error)?;
+        return engine
+            .store
+            .workbench_session_access(&s.session_id, &task.spec)
+            .map_err(super::review::error);
+    }
+    let snapshot = engine
+        .project_config(&project.id)
+        .map_err(super::review::error)?;
+    Ok(SessionAccess::from_project(&snapshot.config))
+}
+
 struct AutoApproval {
+    plan_mode: bool,
+    next_mode: Option<TurnMode>,
     process_default: bool,
     session_override: Option<bool>,
 }
@@ -679,11 +702,31 @@ struct AutoApproval {
 impl AutoApproval {
     fn new(process_default: bool) -> Self {
         Self {
+            plan_mode: false,
+            next_mode: None,
             process_default,
             session_override: None,
         }
     }
 
+    fn mode(&self) -> TurnMode {
+        if self.plan_mode {
+            TurnMode::Plan
+        } else {
+            TurnMode::Act
+        }
+    }
+    fn resume_mode(&mut self, engine: &Engine, session: Option<&ActiveChatSession>) {
+        self.plan_mode = session
+            .and_then(|s| {
+                let task = engine.store.task(s.task_history.last()?).ok()?;
+                engine
+                    .store
+                    .workbench_session_access(&s.session_id, &task.spec)
+                    .ok()
+            })
+            .is_some_and(|s| s.plan);
+    }
     fn enabled(&self) -> bool {
         self.session_override.unwrap_or(self.process_default)
     }
@@ -699,6 +742,8 @@ impl AutoApproval {
 
     fn reset_session(&mut self) {
         self.session_override = None;
+        self.plan_mode = false;
+        self.next_mode = None;
     }
 }
 
@@ -728,27 +773,78 @@ async fn prompt_inline_approval(auto_approve: &mut AutoApproval) -> bool {
     }
 }
 
-async fn execute_turn_and_stream(
+struct TurnPrompt<'a> {
+    question: &'a str,
+    piped: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for TurnPrompt<'a> {
+    fn from(question: &'a str) -> Self {
+        Self {
+            question,
+            piped: None,
+        }
+    }
+}
+
+impl TurnPrompt<'_> {
+    fn title(&self) -> &str {
+        if self.question.is_empty() {
+            self.piped.unwrap_or("")
+        } else {
+            self.question
+        }
+    }
+
+    fn expanded(&self, root: &Path, json_output: bool) -> String {
+        let question = expand_context_mentions(root, self.question, json_output);
+        match self.piped {
+            Some(data) if self.question.is_empty() => data.to_owned(),
+            Some(data) => format!("<stdin>\n{data}\n</stdin>\n\n{question}"),
+            None => question,
+        }
+    }
+}
+
+async fn execute_turn_and_stream<'a>(
     engine: &Arc<Engine>,
     project: &Project,
     route: &Route,
     session_state: &mut Option<ActiveChatSession>,
-    prompt: &str,
+    prompt: impl Into<TurnPrompt<'a>>,
     auto_approve: &mut AutoApproval,
     json_output: bool,
 ) -> Result<Task, Failure> {
-    let enriched_prompt =
-        expand_context_mentions(Path::new(&project.root_path), prompt, json_output);
+    let input = prompt.into();
+    let mode = auto_approve
+        .next_mode
+        .take()
+        .unwrap_or_else(|| auto_approve.mode());
+    let access = session_access(engine, project, session_state.as_ref())?
+        .turn(mode)
+        .map_err(super::review::error)?;
+    let enriched_prompt = if matches!(mode, TurnMode::Review { .. } | TurnMode::StandaloneReview) {
+        input.question.to_owned()
+    } else {
+        input.expanded(Path::new(&project.root_path), json_output)
+    };
+    let prompt = input.title();
 
     let (task_id, run_id, mut cursor) = if let Some(active) = session_state.as_mut() {
         match engine
-            .send_chat_turn(SendChatTurn {
-                session_id: active.session_id.clone(),
-                agent_id: active.agent_id.clone(),
-                expected_last_turn_id: active.last_turn_id.clone(),
-                message: enriched_prompt.clone(),
-                idempotency_key: uuid::Uuid::new_v4().to_string(),
-            })
+            .send_chat_turn_in_mode(
+                SendChatTurn {
+                    write_scopes: Some(access.write_scopes.clone()),
+                    allow_commands: Some(access.allow_commands),
+                    role: Some(access.role.clone()),
+                    session_id: active.session_id.clone(),
+                    agent_id: active.agent_id.clone(),
+                    expected_last_turn_id: active.last_turn_id.clone(),
+                    message: enriched_prompt.clone(),
+                    idempotency_key: uuid::Uuid::new_v4().to_string(),
+                },
+                Some(mode),
+            )
             .await
         {
             Ok(receipt) => {
@@ -763,6 +859,13 @@ async fn execute_turn_and_stream(
                     active.event_cursor,
                 )
             }
+            Err(err)
+                if mode != TurnMode::Act
+                    || err.downcast_ref::<coda::domain::ChatTurnError>()
+                        == Some(&coda::domain::ChatTurnError::InvalidInput) =>
+            {
+                return Err(Failure::custom("turn_error", err.to_string()));
+            }
             Err(err) => {
                 if !json_output {
                     eprintln!("\x1b[33m  ! 无法继续原会话 ({err})，已开启新会话\x1b[0m");
@@ -776,6 +879,7 @@ async fn execute_turn_and_stream(
                     prompt,
                     &enriched_prompt,
                     session_state,
+                    (mode, &access),
                 )
                 .await?
             }
@@ -788,6 +892,7 @@ async fn execute_turn_and_stream(
             prompt,
             &enriched_prompt,
             session_state,
+            (mode, &access),
         )
         .await?
     };
@@ -957,7 +1062,7 @@ async fn execute_turn_and_stream(
                     if !json_output {
                         display_approval_preview(engine, &record);
                     }
-                    let automatic = auto_approve.enabled();
+                    let automatic = mode != TurnMode::Init && auto_approve.enabled();
                     let approve = if automatic {
                         if !json_output {
                             eprintln!("\x1b[90m  ✓ [auto-approved] {}\x1b[0m", record.tool_name);
@@ -1053,6 +1158,7 @@ async fn start_fresh_session(
     display_prompt: &str,
     enriched_prompt: &str,
     session_state: &mut Option<ActiveChatSession>,
+    (mode, access): (TurnMode, &TurnAccess),
 ) -> Result<(String, String, i64), Failure> {
     let snap = engine
         .project_config(&project.id)
@@ -1060,30 +1166,33 @@ async fn start_fresh_session(
     let first_line = display_prompt.lines().next().unwrap_or(display_prompt);
     let title: String = first_line.trim().chars().take(60).collect();
     let run = engine
-        .start_in_project(StartInProject {
-            project_id: project.id.clone(),
-            expected_config_revision: snap.revision,
-            request: RunRequest {
-                title: if title.is_empty() {
-                    "coding session".into()
-                } else {
-                    title
+        .start_in_project_mode(
+            StartInProject {
+                project_id: project.id.clone(),
+                expected_config_revision: snap.revision,
+                request: RunRequest {
+                    title: if title.is_empty() {
+                        "coding session".into()
+                    } else {
+                        title
+                    },
+                    kind: SessionKind::Chat,
+                    tasks: vec![TaskSpec {
+                        name: "coder".into(),
+                        role: access.role.clone(),
+                        route_id: route.id.clone(),
+                        prompt: enriched_prompt.to_owned(),
+                        depends_on: vec![],
+                        write_scopes: access.write_scopes.clone(),
+                        tools: true,
+                        allow_commands: access.allow_commands,
+                        max_rounds: WORKBENCH_MAX_ROUNDS,
+                    }],
                 },
-                kind: SessionKind::Chat,
-                tasks: vec![TaskSpec {
-                    name: "coder".into(),
-                    role: "autonomous coding agent".into(),
-                    route_id: route.id.clone(),
-                    prompt: enriched_prompt.to_owned(),
-                    depends_on: vec![],
-                    write_scopes: vec!["*".into()],
-                    tools: true,
-                    allow_commands: true,
-                    max_rounds: WORKBENCH_MAX_ROUNDS,
-                }],
+                idempotency_key: uuid::Uuid::new_v4().to_string(),
             },
-            idempotency_key: uuid::Uuid::new_v4().to_string(),
-        })
+            Some(mode),
+        )
         .await
         .map_err(|e| Failure::custom("start_error", format!("启动会话失败: {e}")))?;
 
@@ -1173,30 +1282,40 @@ fn read_repl_input<R: BufRead, F: FnMut()>(
     Some(lines.join("\n"))
 }
 
-fn print_repl_help() {
-    println!(
-        "\x1b[1mREPL Slash Commands:\x1b[0m\n\
-         \x20 \x1b[36m/jobs [command]\x1b[0m       List, show, submit, continue or retry exploration jobs\n\
-         \x20 \x1b[36m/sessions\x1b[0m             List recent chat sessions in this workspace\n\
-         \x20 \x1b[36m/resume <id>\x1b[0m          Switch active context to continue a previous session\n\
-         \x20 \x1b[36m/todos\x1b[0m                Show structured task checklist ([✓] / [▸] / [ ]) for the active session\n\
-         \x20 \x1b[36m/checkpoint\x1b[0m           Create a durable checkpoint on the latest modified turn\n\
-         \x20 \x1b[36m/checkpoints\x1b[0m          List durable checkpoints for the active session (or project)\n\
-         \x20 \x1b[36m/restore <ckpt_id>\x1b[0m    Restore workspace files from a durable checkpoint\n\
-         \x20 \x1b[36m/compact\x1b[0m              Compact message history and show tokens/KB saved\n\
-         \x20 \x1b[36m/diff\x1b[0m                 Show workspace Git status/diff summary & recorded task changes\n\
-         \x20 \x1b[36m/undo\x1b[0m                 Restore workspace file edits from the most recent modified turn\n\
-         \x20 \x1b[36m/status\x1b[0m               Show active workspace, route, model, session turns & token usage\n\
-         \x20 \x1b[36m/mcp login <server>\x1b[0m   Authorize a registered MCP server in this workspace\n\
-         \x20 \x1b[36m/routes\x1b[0m               List configured provider routes (active marked with *)\n\
-         \x20 \x1b[36m/route [id]\x1b[0m           Show routes or switch active route (resets session if changed)\n\
-         \x20 \x1b[36m/model <name>\x1b[0m         Switch active route model seamlessly while keeping session context\n\
-         \x20 \x1b[36m/auto\x1b[0m                 Toggle automatic approval for this session (switching restores the process default)\n\
-         \x20 \x1b[36m/new\x1b[0m                  Start a fresh conversation session\n\
-         \x20 \x1b[36m/help\x1b[0m                 Show this command reference\n\
-         \x20 \x1b[36m/exit\x1b[0m                 Cleanly shut down and exit Coda CLI\n\
-         \x1b[90mTip: Reference files with @path, @path:start-end, or @dir/; end a line with \\ for multiline input.\x1b[0m"
-    );
+async fn read_chat_input(
+    prompt_label: &'static str,
+    interactive: bool,
+    json_output: bool,
+) -> Result<Option<String>, Failure> {
+    if interactive {
+        match super::line_editor::read(prompt_label).await {
+            Ok(line) => return Ok(line),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                print!("{prompt_label}");
+                let _ = io::stdout().flush();
+            }
+            Err(err) => return Err(Failure::custom("terminal_error", err.to_string())),
+        }
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        read_repl_input(&mut io::stdin().lock(), || {
+            if !json_output {
+                print!("... ");
+                let _ = io::stdout().flush();
+            }
+        })
+    });
+    #[cfg(unix)]
+    let line = tokio::select! {
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(|e| Failure::custom("signal_error", e.to_string()))?;
+            return Ok(None);
+        }
+        result = read => result,
+    };
+    #[cfg(windows)]
+    let line = read.await;
+    line.map_err(|e| Failure::custom("terminal_error", e.to_string()))
 }
 
 pub(super) async fn run_chat(
@@ -1220,6 +1339,7 @@ pub(super) async fn run_chat(
             args.continue_session, args.resume.as_deref(), json_output,
         ).await?;
         let mut auto_approve = AutoApproval::new(args.auto_approve);
+        auto_approve.resume_mode(&engine, session_state.as_ref());
 
         if !json_output {
             println!(
@@ -1252,34 +1372,14 @@ pub(super) async fn run_chat(
         }
 
         loop {
+            let prompt_label = if auto_approve.plan_mode { "coda [plan]> " } else { "coda> " };
+            let interactive = !json_output && io::stdin().is_terminal() && io::stdout().is_terminal();
             if !json_output {
-                print!("\n\x1b[1;32mcoda>\x1b[0m ");
+                println!();
+                if !interactive { print!("\x1b[1;32m{prompt_label}\x1b[0m"); }
                 let _ = io::stdout().flush();
             }
-            let read = tokio::task::spawn_blocking(move || {
-                let stdin = io::stdin();
-                let mut lock = stdin.lock();
-                read_repl_input(&mut lock, || {
-                    if !json_output {
-                        print!("... ");
-                        let _ = io::stdout().flush();
-                    }
-                })
-            });
-            // On Unix, Tokio's first Ctrl+C listener replaces the default SIGINT
-            // action for the process lifetime. Keep idle Ctrl+C usable after a
-            // /jobs command. Do not race a chat turn or slash command for input:
-            // if interrupted here we leave the REPL, never start another reader.
-            #[cfg(unix)]
-            let maybe_line = tokio::select! {
-                signal = tokio::signal::ctrl_c() => {
-                    signal.map_err(|e| Failure::custom("signal_error", e.to_string()))?;
-                    break;
-                }
-                line = read => line.unwrap_or(None),
-            };
-            #[cfg(not(unix))]
-            let maybe_line = read.await.unwrap_or(None);
+            let maybe_line = read_chat_input(prompt_label, interactive, json_output).await?;
 
             let Some(raw_line) = maybe_line else {
                 break;
@@ -1298,16 +1398,31 @@ pub(super) async fn run_chat(
                     .unwrap_or((cmd_rest, ""));
                 match slash_cmd {
                     "exit" | "quit" | "q" => break,
-                    "help" | "h" | "?" => print_repl_help(),
+                    "help" | "h" | "?" => super::slash_commands::print_help(),
                     "mcp" => {
                         let args: Vec<_> = arg_str.split_whitespace().collect();
+                        if matches!(args.as_slice(), [] | ["list"] | ["list","--probe"] | ["--probe"]) {
+                            let root=Path::new(&project.root_path);
+                            let result=async {
+                                let mut report=coda::mcp::inspect_workspace_servers(Some(&engine.store),root)?;
+                                if args.contains(&"--probe") {
+                                    coda::mcp::probe_workspace_servers(Some(engine.store.clone()),root,&mut report).await?;
+                                }
+                                Ok::<_,anyhow::Error>(report)
+                            }.await;
+                            match result {
+                                Ok(report) => super::doctor::print_servers(&report,json_output)?,
+                                Err(e) => Failure::custom("mcp_inspection",e.to_string()).print(json_output),
+                            }
+                            continue;
+                        }
                         let (server, callback_port) = match args.as_slice() {
                             ["login", server] => (*server, Some(0)),
                             ["login", server, "--callback-port", port] => (*server, port.parse::<u16>().ok()),
                             _ => ("", None),
                         };
                         let Some(port) = callback_port else {
-                            eprintln!("用法：/mcp login <server> [--callback-port <port>]");
+                            eprintln!("用法：/mcp [list [--probe] | login <server> [--callback-port <port>]]");
                             continue;
                         };
                         match coda::mcp::oauth::login(&engine.store, Path::new(&project.root_path), server, port).await {
@@ -1329,7 +1444,9 @@ pub(super) async fn run_chat(
                             eprintln!("请先开启会话或用 /resume 选择会话。");
                             continue;
                         };
-                        match super::jobs::slash(&engine, &active.session_id, arg_str, json_output).await {
+                        // Durable exploration holds the provider and retry state machines.
+                        // Poll it on the heap to fit the Windows main thread's stack.
+                        match Box::pin(super::jobs::slash(&engine, &active.session_id, arg_str, json_output)).await {
                             Ok(()) => {}
                             Err(error) => error.print(json_output),
                         }
@@ -1359,13 +1476,14 @@ pub(super) async fn run_chat(
                         }
                     }
                     "resume" => {
-                        if arg_str.is_empty() {
-                            println!("用法: /resume <session_id_or_run_id> (输入 /sessions 查看列表)");
-                        } else {
-                            match resolve_session_by_id(&engine, &project, arg_str).and_then(|summary| {
-                                let effective = summary.effective_route(&engine)?;
-                                Ok((summary, effective))
-                            }) {
+                        let summary = match select_session(&engine, &project, arg_str, !json_output).await {
+                            Ok(Some(s)) => s,
+                            Ok(None) => continue,
+                            Err(err) => { err.print(json_output); continue; }
+                        };
+                        {
+                            match summary.effective_route(&engine).map(|effective| (summary, effective)) {
+
                                 Ok((summary, effective)) => {
                                     route = effective;
                                     println!(
@@ -1379,10 +1497,70 @@ pub(super) async fn run_chat(
                                         auto_approve.reset_session();
                                     }
                                     session_state = Some(summary.into_active());
+                                    auto_approve.resume_mode(&engine, session_state.as_ref());
                                 }
                                 Err(err) => err.print(false),
                             }
                         }
+                    }
+                    "fork" => {
+                        let Some(active) = &session_state else { eprintln!("尚无当前会话"); continue; };
+                        let source=active.session_id.clone();
+                        match engine.store.fork_chat_session(&source,(!arg_str.is_empty()).then_some(arg_str)) {
+                            Ok(new) => match select_session(&engine,&project,&new.id.0,false).await {
+                                Ok(Some(summary)) => {
+                                    route=summary.effective_route(&engine)?;
+                                    session_state=Some(summary.into_active());
+                                    let inherited_plan = auto_approve.plan_mode;
+                                    auto_approve.reset_session();
+                                    auto_approve.plan_mode = inherited_plan;
+                                    println!("已切至分叉会话 {} ({})。两条会话共用同一工作目录；文件修改直接作用于当前目录。用 /resume {} 返回原对话。",new.title,new.id.0,source.0);
+                                }
+                                Ok(None) => eprintln!("已创建分叉会话 {}；可用 /resume 切换。",new.id.0),
+                                Err(e) => e.print(json_output),
+                            },
+                            Err(e) => Failure::custom("fork_failed",e.to_string()).print(json_output),
+                        }
+                    }
+                    "copy" | "export" => {
+                        let Some(active)=&session_state else { eprintln!("尚无当前会话"); continue; };
+                        let outcome=if slash_cmd=="copy" {
+                            let n=if arg_str.is_empty() {Some(1)} else {arg_str.parse::<usize>().ok()};
+                            match n {
+                                Some(n) => super::transcript::copy(&engine,&active.session_id,n).map(|()|format!("已复制倒数第 {n} 条回复")),
+                                None => Err(anyhow::anyhow!("用法 /copy [正整数]")),
+                            }
+                        } else {
+                            super::transcript::export(&engine,&active.session_id,Path::new(&project.root_path),arg_str)
+                                .map(|path|format!("已导出 {}",path.display()))
+                        };
+                        match outcome {Ok(msg)=>println!("{msg}"),Err(e)=>Failure::custom("transcript",e.to_string()).print(json_output)}
+                    }
+                    "init" => {
+                        if !matches!(arg_str,""|"--force") { eprintln!("用法 /init [--force]"); continue; }
+                        if auto_approve.plan_mode { eprintln!("计划模式为只读；使用 /plan off 后再生成项目说明。"); continue; }
+                        let file=Path::new(&project.root_path).join("AGENTS.md");
+                        match std::fs::symlink_metadata(&file) {
+                            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {eprintln!("AGENTS.md 必须为普通文件");continue;}
+                            Ok(_) if arg_str!="--force" => {eprintln!("AGENTS.md 已存在；使用 /init --force 审阅替换草稿。");continue;}
+                            Err(e) if e.kind()!=io::ErrorKind::NotFound => {eprintln!("无法检查 AGENTS.md：{e}");continue;}
+                            _ => {}
+                        }
+                        auto_approve.next_mode=Some(TurnMode::Init);
+                        let prompt="阅读当前工程的目录、清单、现有构建脚本和代码约定。生成适用于本工程的 AGENTS.md 草稿，列出模块边界、实际可用的构建与测试命令和贡献规范。通过 write_file 或 edit_file 仅写工程根目录的 AGENTS.md，提交逐行差异供用户批准。";
+                        match execute_turn_and_stream(&engine,&project,&route,&mut session_state,prompt,&mut auto_approve,json_output).await {
+                            Ok(task) if task.status!="completed" => eprintln!("生成草稿结束状态：{}",task.status),
+                            Ok(_) => {},
+                            Err(e) => e.print(json_output),
+                        }
+                    }
+                    "rename" => {
+                        if let Some(active) = &session_state {
+                            match engine.store.rename_session(&active.session_id, arg_str) {
+                                Ok(()) => println!("会话已重命名为 {}", arg_str.trim()),
+                                Err(err) => eprintln!("重命名失败：{err}"),
+                            }
+                        } else { eprintln!("请先开启或恢复一个会话。"); }
                     }
                     "todos" | "todo" => {
                         let latest_tid = session_state
@@ -1600,7 +1778,7 @@ pub(super) async fn run_chat(
                         } else if !host_route_id_valid(arg_str) {
                             eprintln!("无效的路由 ID `{arg_str}`。");
                         } else {
-                            match ensure_route_ready(&engine, Some(arg_str), None).await {
+                            match ensure_route_ready(&engine, &project.id,Some(arg_str), None).await {
                                 Ok(selected) => {
                                     let changed = selected.id != route.id;
                                     match ensure_project_route_ready(
@@ -1637,7 +1815,7 @@ pub(super) async fn run_chat(
                         if arg_str.is_empty() {
                             println!("当前路由 `{}` 使用模型: \x1b[1m{}\x1b[0m", route.id, route.model);
                         } else {
-                            match ensure_route_ready(&engine, Some(&route.id), Some(arg_str)).await
+                            match ensure_route_ready(&engine, &project.id,Some(&route.id), Some(arg_str)).await
                             {
                                 Ok(updated) => {
                                     route = updated;
@@ -1663,6 +1841,75 @@ pub(super) async fn run_chat(
                             }
                         }
                     }
+                    "plan" => {
+                        let plan = match arg_str {
+                            "" => !auto_approve.plan_mode,
+                            "off" => false,
+                            _ => true,
+                        };
+                        if let Some(active)=&session_state && let Err(e)=engine.store.set_workbench_plan(&active.session_id,&active.last_turn_id,plan) {
+                            super::review::error(e).print(json_output);
+                            continue;
+                        }
+                        auto_approve.plan_mode=plan;
+                        if json_output {println!("{}",json!({"mode":if auto_approve.plan_mode {"Plan"}else{"Act"}}));}
+                        else {println!("Mode: {}", if auto_approve.plan_mode { "Plan (read-only)" } else { "Act" });}
+                        if !matches!(arg_str, "" | "on" | "off") {
+                            match execute_turn_and_stream(&engine, &project, &route, &mut session_state, arg_str, &mut auto_approve, json_output).await {
+                                Ok(task) if json_output => println!("{}",json!({"status":task.status,"output":task.output,"error":task.error})),
+                                Ok(task) if task.status != "completed" => eprintln!("Planning ended with status {}: {}",task.status,task.error.unwrap_or_default()),
+                                Ok(_) => {}
+                                Err(e) => e.print(json_output),
+                            }
+                        }
+                    }
+                    "permissions" => {
+                        let access = session_access(&engine,&project,session_state.as_ref())?.turn(auto_approve.mode()).map_err(super::review::error)?;
+                        let plugins = ["builtin.files","builtin.shell"].map(|id| {
+                            let enabled=engine.plugin_status(id).is_ok_and(|s| s.desired.enabled && s.runtime.admission_open);
+                            json!({"id":id,"enabled":enabled})
+                        });
+                        let mcp = coda::mcp::inspect_workspace_servers(Some(&engine.store),Path::new(&project.root_path));
+                        let (servers,issues) = match mcp {
+                            Ok(info) => (info.servers.into_iter().map(|s| json!({"name":s.name,"enabled":s.enabled,"status":s.status})).collect::<Vec<_>>(),info.issues),
+                            Err(e) => (Vec::new(),vec![e.to_string()]),
+                        };
+                        let info = json!({"mode": if auto_approve.plan_mode {"Plan"} else {"Act"},
+                            "auto_approve":auto_approve.enabled(),"read_root":project.root_path,"write_scopes":access.write_scopes,
+                            "allow_commands":access.allow_commands,"plugins":plugins,"mcp_enabled_for_turn":access.allow_commands && plugins[1]["enabled"]==true,
+                            "mcp_servers":servers,"mcp_issues":issues});
+                        if json_output {println!("{info}");} else {println!("{}",serde_json::to_string_pretty(&info).unwrap_or_default());}
+                    }
+                    "context" => {
+                        let task = session_state.as_ref().and_then(|s| s.task_history.last()).map(|id| engine.store.task(id)).transpose().map_err(super::review::error)?;
+                        let access = session_access(&engine,&project,session_state.as_ref())?.turn(auto_approve.mode()).map_err(super::review::error)?;
+                        match super::context_stats::describe(&engine, &project, &route, task.as_ref(), &access.role, &access.write_scopes, access.allow_commands).await {
+                            Ok(stats) => super::context_stats::print(&stats,json_output),
+                            Err(error) => eprintln!("Context: {error}"),
+                        }
+                    }
+                    "review" => {
+                        let result: Result<(), Failure> = async {
+                            let (base, focus) = super::review::parse_review(arg_str)?;
+                            let root = Path::new(&project.root_path);
+                            let task = session_state.as_ref().and_then(|s|s.task_history.last()).map(|id|engine.store.task(id)).transpose().map_err(super::review::error)?;
+                            let patch = super::review::patch(&engine,root,task.as_ref(),base,false,None).await?;
+                            if patch.is_empty() {
+                                if json_output {println!("{}",json!({"ok":true,"status":"clean","output":"No changes to review."}));}
+                                else {println!("No changes to review.");}
+                                return Ok(());
+                            }
+                            super::review::require_network_grant(&engine,&project,&route)?;
+                            let summary = coda::git_diff::workbench_summary(root,base).await.unwrap_or_default();
+                            let prompt = super::review::prompt(&patch, &engine.scrub_transcript(&summary).map_err(super::review::error)?, focus)?;
+                            auto_approve.next_mode=Some(TurnMode::Review { resume_plan:auto_approve.plan_mode });
+                            let task = execute_turn_and_stream(&engine,&project,&route,&mut session_state,prompt.as_str(),&mut auto_approve,json_output).await?;
+                            if json_output { println!("{}",json!({"ok":task.status=="completed","status":task.status,"output":task.output,"error":task.error})); }
+                            if task.status!="completed" {return Err(Failure::custom("task_failed",task.error.unwrap_or(task.status)));}
+                            Ok(())
+                        }.await;
+                        if let Err(error)=result {error.print(json_output);}
+                    }
                     "status" => {
                         println!("Workspace   : {}", project.root_path);
                         println!("Project ID  : {}", project.id.0);
@@ -1686,6 +1933,18 @@ pub(super) async fn run_chat(
                     }
                     "diff" => {
                         let root = Path::new(&project.root_path);
+                        if !arg_str.is_empty() {
+                            let result: Result<(), Failure> = async {
+                                let (base, staged, path) = super::review::parse_diff(arg_str)?;
+                                let task = session_state.as_ref().and_then(|s| s.task_history.last()).map(|id|engine.store.task(id)).transpose().map_err(super::review::error)?;
+                                let diff = super::review::patch(&engine,root,task.as_ref(),base,staged,path).await?;
+                                super::review::print_patch(&diff,json_output);
+                                Ok(())
+                            }.await;
+                            if let Err(error)=result {error.print(json_output);}
+                            continue;
+                        }
+                        println!("Use /diff <path>, /diff --all, /diff --staged [path], or /diff --base <ref> [path].");
                         if let Some(status) = run_quick_git(root, &["status", "--short"]) {
                             if status.is_empty() {
                                 println!("Git working tree is clean.");
@@ -1768,6 +2027,166 @@ pub(super) async fn run_chat(
     result
 }
 
+const PIPE_LIMIT: usize = 512 * 1024;
+
+fn read_piped_input(reader: impl Read) -> Result<Option<String>, Failure> {
+    let mut bytes = Vec::new();
+    reader
+        .take((PIPE_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Failure::custom("invalid_input", format!("无法读取 stdin: {e}")))?;
+    let truncated = bytes.len() > PIPE_LIMIT;
+    bytes.truncate(PIPE_LIMIT);
+    let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&raw[..e.valid_up_to()]).expect("validated UTF-8 prefix")
+        }
+        Err(_) => {
+            return Err(Failure::fixed(
+                "invalid_input",
+                "stdin 必须为 UTF-8 文本",
+                false,
+            ));
+        }
+    };
+    if truncated {
+        eprintln!("stdin 超过 512 KiB，仅使用首段内容。");
+        return Ok(Some(format!("{text}\n[stdin truncated at 512 KiB]")));
+    }
+    Ok((!text.trim().is_empty()).then(|| text.trim_end_matches(['\n', '\r']).to_owned()))
+}
+
+pub(super) async fn run_review(
+    instance_lock: &mut Option<std::fs::File>,
+    top_data_dir: Option<PathBuf>,
+    top_workspace: Option<PathBuf>,
+    json_output: bool,
+    args: super::review::ReviewArgs,
+) -> Result<(), Failure> {
+    let data_dir = resolve_user_data_dir(args.data_dir.or(top_data_dir));
+    let root = args
+        .dir
+        .or(top_workspace)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .canonicalize()
+        .map_err(super::review::error)?;
+    let raw = coda::git_diff::workbench_patch(&root, args.base.as_deref(), false, None)
+        .await
+        .map_err(super::review::error)?
+        .ok_or_else(|| {
+            super::review::error("Use /review in a session to inspect recorded edits outside Git.")
+        })?;
+    if raw.is_empty() {
+        if json_output {
+            println!(
+                "{}",
+                json!({"ok":true,"status":"clean","output":"No changes to review."})
+            );
+        } else {
+            println!("No changes to review.");
+        }
+        return Ok(());
+    }
+    let engine = open_local_engine(instance_lock, &data_dir)?;
+    let result = async {
+        let summary = coda::git_diff::workbench_summary(&root, args.base.as_deref())
+            .await
+            .map_err(super::review::error)?;
+        let project = resolve_workbench_project(&engine, root).await?;
+        let config = engine
+            .project_config(&project.id)
+            .map_err(super::review::error)?;
+        let fresh = config.has_initial_defaults();
+        let route_id = args
+            .route
+            .as_deref()
+            .or(config.config.default_route_id.as_deref())
+            .or_else(|| config.config.allowed_route_ids.first().map(String::as_str));
+        if !fresh
+            && (!config.config.tools
+                || !route_id
+                    .is_some_and(|id| config.config.allowed_route_ids.iter().any(|r| r == id)))
+        {
+            return Err(Failure::custom(
+                "project_permission",
+                "Project configuration does not authorize read tools and this review route.",
+            ));
+        }
+        let route = if fresh {
+            ensure_route_ready(&engine, &project.id, route_id, args.model.as_deref()).await?
+        } else {
+            super::review::existing_route(
+                &engine,
+                &project,
+                &config.config,
+                args.route.as_deref(),
+                args.model.as_deref(),
+            )?
+        };
+        if fresh {
+            engine
+                .configure_project(ConfigureProject {
+                    project_id: project.id.clone(),
+                    expected_revision: config.revision,
+                    config: ProjectConfig {
+                        allowed_route_ids: vec![route.id.clone()],
+                        default_route_id: Some(route.id.clone()),
+                        tools: true,
+                        write_scopes: vec![],
+                        allow_commands: false,
+                    },
+                })
+                .await
+                .map_err(super::review::error)?;
+            prepare_workbench_route(&engine, &project, &route.id)?;
+        }
+        super::review::require_network_grant(&engine, &project, &route)?;
+        let mut active = None;
+        let prompt = super::review::prompt(
+            &engine
+                .scrub_transcript(&raw)
+                .map_err(super::review::error)?,
+            &engine
+                .scrub_transcript(&summary)
+                .map_err(super::review::error)?,
+            &args.focus.join(" "),
+        )?;
+        let mut approvals = AutoApproval::new(false);
+        approvals.next_mode = Some(TurnMode::StandaloneReview);
+        let task = execute_turn_and_stream(
+            &engine,
+            &project,
+            &route,
+            &mut active,
+            prompt.as_str(),
+            &mut approvals,
+            json_output,
+        )
+        .await?;
+        if json_output {
+            println!(
+                "{}",
+                json!({"ok":task.status=="completed","status":task.status,"task_id":task.id,
+                "run_id":task.run_id,"session_id":active.as_ref().map(|s| &s.session_id.0),
+                "output":task.output,"error":task.error,"usage":task.usage})
+            );
+        }
+        if task.status == "completed" {
+            Ok(())
+        } else {
+            Err(Failure::custom(
+                "task_failed",
+                task.error.unwrap_or(task.status),
+            ))
+        }
+    }
+    .await;
+    let _ = engine.shutdown(Duration::from_secs(10)).await;
+    result
+}
+
 pub(super) async fn run_ask(
     instance_lock: &mut Option<std::fs::File>,
     top_data_dir: Option<PathBuf>,
@@ -1781,7 +2200,27 @@ pub(super) async fn run_ask(
         .or(top_workspace)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let prompt = args.prompt.join(" ");
+    let question = if args.prompt.as_slice() == ["-"] {
+        String::new()
+    } else {
+        args.prompt.join(" ")
+    };
+    let piped = if io::stdin().is_terminal() {
+        None
+    } else {
+        read_piped_input(io::stdin().lock())?
+    };
+    if question.trim().is_empty() && piped.is_none() {
+        return Err(Failure::fixed(
+            "invalid_input",
+            "请提供问题或通过 stdin 输入内容",
+            false,
+        ));
+    }
+    let prompt = TurnPrompt {
+        question: question.trim(),
+        piped: piped.as_deref(),
+    };
 
     let engine = open_local_engine(instance_lock, &data_dir)?;
     let outcome = async {
@@ -1796,13 +2235,14 @@ pub(super) async fn run_ask(
         )
         .await?;
         let mut auto_approve = AutoApproval::new(args.auto_approve);
+        auto_approve.resume_mode(&engine, session_state.as_ref());
 
         let task = execute_turn_and_stream(
             &engine,
             &project,
             &route,
             &mut session_state,
-            prompt.trim(),
+            prompt,
             &mut auto_approve,
             json_output,
         )
@@ -1843,6 +2283,20 @@ pub(super) async fn run_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_is_bounded_and_keeps_utf8_at_a_truncated_boundary() {
+        let text = "中".repeat(PIPE_LIMIT / 3 + 2);
+        let clipped = read_piped_input(text.as_bytes()).unwrap().unwrap();
+        assert!(clipped.ends_with("[stdin truncated at 512 KiB]"));
+        assert!(clipped.starts_with('中'));
+        assert!(read_piped_input(b" \n".as_slice()).unwrap().is_none());
+        assert!(read_piped_input(&[0xff][..]).is_err());
+        assert_eq!(
+            read_piped_input(b"one\n".as_slice()).unwrap().as_deref(),
+            Some("one")
+        );
+    }
 
     #[test]
     fn exploration_progress_shows_only_single_line_file_labels() {

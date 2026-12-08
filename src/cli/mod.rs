@@ -1,12 +1,19 @@
 //! CLI argument definitions, validation, and local workbench dispatch.
 
+mod clipboard;
 mod computer;
+mod context_stats;
+mod doctor;
 mod http_admin;
 mod init_route;
 mod jobs;
+mod line_editor;
 mod media;
 mod mentions;
 mod repl;
+mod review;
+mod slash_commands;
+mod transcript;
 
 use clap::{Args, Subcommand, ValueEnum};
 use coda::budget::BudgetConfig;
@@ -31,6 +38,10 @@ pub enum Command {
     Chat(ChatArgs),
     /// One-shot in-process coding execution in the target directory.
     Ask(AskArgs),
+    /// Review working tree changes or changes relative to a base branch.
+    Review(review::ReviewArgs),
+    /// Inspect installation, workspace and data health without initializing a database.
+    Doctor(doctor::DoctorArgs),
     /// Submit and inspect durable read-only exploration jobs in a chat session.
     Jobs(jobs::JobsArgs),
     /// Run multimodal media protocol requests (embeddings, rerank, images).
@@ -70,6 +81,8 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum McpCommand {
+    /// List workspace MCP servers and optionally probe their tools.
+    List(doctor::McpListArgs),
     /// Authorize a registered OAuth server in the browser.
     Login {
         server: String,
@@ -123,7 +136,7 @@ pub struct InitArgs {
     pub data_dir: Option<PathBuf>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct ChatArgs {
     /// Optional initial prompt to run immediately upon entering the session.
     pub prompt: Vec<String>,
@@ -139,10 +152,10 @@ pub struct ChatArgs {
     /// Continue the most recent chat session in this workspace.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub continue_session: bool,
-    /// Resume a specific session ID or run ID.
+    /// Resume a session by title, ID or ID prefix.
     #[arg(
         long = "resume",
-        value_name = "ID",
+        value_name = "ID_OR_TITLE",
         conflicts_with = "continue_session"
     )]
     pub resume: Option<String>,
@@ -154,10 +167,9 @@ pub struct ChatArgs {
     pub data_dir: Option<PathBuf>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct AskArgs {
-    /// Coding instruction or question to execute.
-    #[arg(required = true)]
+    /// Coding instruction or question. Redirect stdin or pass "-" to read input from a pipe.
     pub prompt: Vec<String>,
     /// Target workspace directory (defaults to current working directory).
     #[arg(long)]
@@ -171,10 +183,10 @@ pub struct AskArgs {
     /// Continue the most recent chat session in this workspace.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub continue_session: bool,
-    /// Resume a specific session ID or run ID.
+    /// Resume a session by title, ID or ID prefix.
     #[arg(
         long = "resume",
-        value_name = "ID",
+        value_name = "ID_OR_TITLE",
         conflicts_with = "continue_session"
     )]
     pub resume: Option<String>,
@@ -967,6 +979,8 @@ impl Command {
             Self::Init(_)
                 | Self::Chat(_)
                 | Self::Ask(_)
+                | Self::Doctor(_)
+                | Self::Review(_)
                 | Self::Jobs(_)
                 | Self::Media(_)
                 | Self::Computer { .. }
@@ -984,24 +998,35 @@ impl Command {
             }
             Self::Jobs(args) => valid_id(&args.session),
             Self::Media(args) => args.valid(),
-            Self::Computer { .. } => true,
+            Self::Computer { .. }
+            | Self::Doctor(_)
+            | Self::Review(_)
+            | Self::Mcp {
+                command: McpCommand::List(_),
+            } => true,
             Self::Chat(args) => {
                 args.route.as_deref().is_none_or(host_route_id_valid)
                     && args
                         .model
                         .as_deref()
                         .is_none_or(|m| !m.trim().is_empty() && m.len() <= 500)
-                    && args.resume.as_deref().is_none_or(valid_id)
+                    && args
+                        .resume
+                        .as_deref()
+                        .is_none_or(|q| secrets::safe_metadata_text("resume", q).is_ok())
             }
             Self::Ask(args) => {
                 let text = args.prompt.join(" ");
-                valid_message(&text)
+                text.len() <= 100_000
                     && args.route.as_deref().is_none_or(host_route_id_valid)
                     && args
                         .model
                         .as_deref()
                         .is_none_or(|m| !m.trim().is_empty() && m.len() <= 500)
-                    && args.resume.as_deref().is_none_or(valid_id)
+                    && args
+                        .resume
+                        .as_deref()
+                        .is_none_or(|q| secrets::safe_metadata_text("resume", q).is_ok())
             }
             Self::Mcp {
                 command: McpCommand::Login { server, .. },
@@ -1310,6 +1335,20 @@ pub async fn execute_local(
 ) -> Result<(), Failure> {
     enable_windows_ansi();
     match command {
+        Command::Review(args) => {
+            repl::run_review(
+                instance_lock,
+                top_data_dir,
+                top_workspace,
+                json_output,
+                args,
+            )
+            .await
+        }
+        Command::Doctor(args) => doctor::run(top_data_dir, top_workspace, args, json_output).await,
+        Command::Mcp {
+            command: McpCommand::List(args),
+        } => doctor::list(top_data_dir, top_workspace, args, json_output).await,
         Command::Computer { command } => computer::run(command, top_workspace, json_output).await,
         Command::Mcp {
             command:

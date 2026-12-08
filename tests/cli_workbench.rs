@@ -19,6 +19,13 @@ use std::{
 #[path = "support/cli_approval.rs"]
 mod cli_approval;
 
+#[path = "cli_workbench/commands_input.rs"]
+mod commands_input;
+#[path = "cli_workbench/review_modes.rs"]
+mod review_modes;
+#[path = "cli_workbench/session_utilities.rs"]
+mod session_utilities;
+
 #[cfg(unix)]
 #[test]
 fn host_check_uses_per_user_data_dir_and_respects_overrides() {

@@ -324,13 +324,14 @@ pub(crate) struct GitOutput {
 }
 
 fn git_command(root: &Path) -> Result<tokio::process::Command, GitDiffError> {
+    let workspace_root = root.canonicalize().map_err(|_| GitDiffError::Unavailable)?;
     let executable = std::env::var_os("PATH")
         .and_then(|path| {
             std::env::split_paths(&path)
                 .filter(|dir| dir.is_absolute())
                 .map(|dir| dir.join(if cfg!(windows) { "git.exe" } else { "git" }))
                 .filter_map(|candidate| candidate.canonicalize().ok())
-                .find(|candidate| candidate.is_file() && !candidate.starts_with(root))
+                .find(|candidate| candidate.is_file() && !candidate.starts_with(&workspace_root))
         })
         .ok_or(GitDiffError::Unavailable)?;
 
@@ -379,13 +380,29 @@ pub(crate) async fn run_command(
     limit: usize,
     timeout: Duration,
 ) -> Result<GitOutput, GitDiffError> {
+    run_bounded_command(
+        command,
+        limit,
+        timeout,
+        crate::process_lifetime::OverflowPolicy::Terminate,
+    )
+    .await
+}
+
+async fn run_bounded_command(
+    command: tokio::process::Command,
+    limit: usize,
+    timeout: Duration,
+    overflow: crate::process_lifetime::OverflowPolicy,
+) -> Result<GitOutput, GitDiffError> {
     use crate::process_lifetime::{CompletionReason, Outcome};
-    let spec = crate::execution_authority::command_spec(
+    let mut spec = crate::execution_authority::command_spec(
         &command,
         limit,
         std::time::Instant::now() + timeout,
     )
     .map_err(|_| GitDiffError::Unavailable)?;
+    spec.overflow = overflow;
 
     let outcome = if crate::execution_authority::current().is_some() {
         crate::execution_authority::run_process(spec)
@@ -412,6 +429,11 @@ async fn git(root: &Path, args: &[&str], limit: usize) -> Result<GitOutput, GitD
     }
     command.args(args);
     run_command(command, limit, Duration::from_secs(10)).await
+}
+
+pub async fn version(root: &Path) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    text_out(git(&root, &["--version"], 4096).await.ok()?).ok()
 }
 
 fn text_out(output: GitOutput) -> Result<String, GitDiffError> {
@@ -585,6 +607,213 @@ fn build_patch(
         return (GitDiffStatus::TooLarge, None);
     }
     (GitDiffStatus::Text, Some(patch))
+}
+
+// Keep the prefix of model-facing summaries and patches if Git prints more
+// than the budget. Low-level blob/identity reads still reject truncated data.
+async fn bounded_review_git(
+    root: &Path,
+    args: &[&str],
+    limit: usize,
+) -> Result<GitOutput, GitDiffError> {
+    let mut cmd = git_command(root)?;
+    cmd.args(args);
+    run_bounded_command(
+        cmd,
+        limit,
+        Duration::from_secs(10),
+        crate::process_lifetime::OverflowPolicy::TruncateAndDrain,
+    )
+    .await
+}
+
+pub(crate) async fn prompt_status(root: &Path) -> Result<String, GitDiffError> {
+    text_out(bounded_review_git(root, &["status", "--short", "--branch", "--", "."], 16_384).await?)
+}
+
+// Git otherwise diffs the whole repository when launched in a subdirectory, and
+// Git can track sensitive paths that the workspace file tools would never expose.
+async fn append_visible_patch(
+    root: &Path,
+    args: &[&str],
+    path: Option<&str>,
+    out: &mut String,
+) -> anyhow::Result<bool> {
+    let mut names = args.to_vec();
+    names.extend([
+        "--relative",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "--",
+        path.unwrap_or("."),
+    ]);
+    let listing = bounded_review_git(root, &names, PATCH_LIMIT).await?;
+    anyhow::ensure!(listing.code == Some(0), "Cannot list changed files");
+    let mut truncated = listing.bytes.len() >= PATCH_LIMIT;
+    let mut paths = Vec::new();
+    for entry in listing.bytes.split_inclusive(|&b| b == 0) {
+        let Some(entry) = entry.strip_suffix(&[0]) else {
+            truncated = true;
+            break;
+        };
+        let Ok(name) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if workspace::resolve(root, name, false, &[]).is_ok() {
+            paths.push(name);
+        } else {
+            out.push_str(&format!("{name} (content unavailable)\n"));
+        }
+        if out.len() >= PATCH_LIMIT {
+            return Ok(true);
+        }
+    }
+    let mut pending = paths.as_slice();
+    while !pending.is_empty() {
+        // Keep comfortably below the Windows process argument length limit.
+        let mut bytes = 0;
+        let count = pending
+            .iter()
+            .take_while(|p| {
+                bytes += p.len() + 4;
+                bytes < 16_000
+            })
+            .count()
+            .max(1);
+        let (batch, tail) = pending.split_at(count);
+        let mut flags = args.to_vec();
+        flags.extend(["--relative", "--no-renames", "--"]);
+        flags.extend_from_slice(batch);
+        let diff = bounded_review_git(root, &flags, PATCH_LIMIT).await?;
+        anyhow::ensure!(diff.code == Some(0), "Cannot read changed files");
+        truncated |= diff.bytes.len() >= PATCH_LIMIT;
+        out.push_str(&String::from_utf8_lossy(&diff.bytes));
+        if out.len() >= PATCH_LIMIT {
+            return Ok(true);
+        }
+        pending = tail;
+    }
+    Ok(truncated)
+}
+
+/// Collect a bounded read-only patch for CLI review. The base view compares commits,
+/// while the working-tree view includes index changes and untracked text files.
+pub async fn workbench_patch(
+    root: &Path,
+    base: Option<&str>,
+    staged: bool,
+    path: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    use anyhow::{bail, ensure};
+    if let Some(path) = path {
+        workspace::resolve(root, path, false, &[])?;
+    }
+    match git(root, &["rev-parse", "--is-inside-work-tree"], 64).await {
+        Ok(result) if result.code == Some(0) => (),
+        _ if !root.ancestors().any(|dir| dir.join(".git").exists()) => return Ok(None),
+        _ => anyhow::bail!("Git repository is unavailable"),
+    }
+    let mut out = String::new();
+    let mut git_args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+    let merge_base;
+    let head = head_oid(root).await?;
+    if let Some(base) = base {
+        ensure!(
+            !base.is_empty() && !base.starts_with('-') && !base.chars().any(char::is_control),
+            "Invalid base reference"
+        );
+        let resolved = git(root, &["merge-base", base, "HEAD"], 256).await?;
+        ensure!(
+            resolved.code == Some(0),
+            "Cannot resolve merge-base for {base} and HEAD"
+        );
+        merge_base = text_out(resolved)?;
+        ensure!(valid_oid(&merge_base), "Invalid merge base");
+        git_args.extend([merge_base.as_str(), "HEAD"]);
+    } else if staged {
+        git_args.push("--cached");
+    } else if head.is_some() {
+        git_args.push("HEAD");
+    }
+    let mut truncated = false;
+    if !staged && base.is_none() && head.is_none() {
+        let mut cached = git_args.clone();
+        cached.push("--cached");
+        truncated |= append_visible_patch(root, &cached, path, &mut out).await?;
+    }
+    truncated |= append_visible_patch(root, &git_args, path, &mut out).await?;
+    if !staged && base.is_none() {
+        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+        args.push(path.unwrap_or("."));
+        let untracked = bounded_review_git(root, &args, PATCH_LIMIT).await?;
+        ensure!(untracked.code == Some(0), "git ls-files failed");
+        for item in untracked.bytes.split(|&c| c == 0).filter(|s| !s.is_empty()) {
+            if out.len() >= PATCH_LIMIT {
+                truncated = true;
+                break;
+            }
+            let Ok(name) = std::str::from_utf8(item) else {
+                continue;
+            };
+            let current = match read_worktree_file(root, name).await {
+                Ok(bytes) => bytes,
+                Err(GitDiffError::InvalidPath | GitDiffError::Unsupported) => {
+                    out.push_str(&format!("Untracked {name} (content unavailable)\n"));
+                    continue;
+                }
+                Err(error) => bail!("{name}: {error}"),
+            };
+            let (state, patch) = build_patch(&SideBytes::Missing, &current, name);
+            match patch {
+                Some(patch) => out.push_str(&patch),
+                None => out.push_str(&format!("Untracked {name} ({state:?})\n")),
+            }
+        }
+    }
+    if truncated || out.len() > PATCH_LIMIT {
+        let end = out.floor_char_boundary(PATCH_LIMIT.min(out.len()));
+        out.truncate(end);
+        out.push_str("\n[patch truncated; read changed files for remaining context]\n");
+    }
+    Ok(Some(out))
+}
+
+pub async fn workbench_summary(root: &Path, base: Option<&str>) -> anyhow::Result<String> {
+    if let Some(base) = base {
+        anyhow::ensure!(
+            !base.is_empty() && !base.starts_with('-') && !base.chars().any(char::is_control),
+            "Invalid base reference"
+        );
+        let merge = text_out(git(root, &["merge-base", base, "HEAD"], 256).await?)?;
+        anyhow::ensure!(valid_oid(&merge), "Invalid merge base");
+        let range = format!("{merge}..HEAD");
+        let log = text_out(
+            bounded_review_git(root, &["log", "--oneline", &range, "--", "."], 16384).await?,
+        )?;
+        let stat = text_out(
+            bounded_review_git(
+                root,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--stat",
+                    &merge,
+                    "HEAD",
+                    "--",
+                    ".",
+                ],
+                16384,
+            )
+            .await?,
+        )?;
+        Ok(format!("{log}\n{stat}"))
+    } else {
+        Ok(text_out(
+            bounded_review_git(root, &["status", "--short", "--", "."], 16384).await?,
+        )?)
+    }
 }
 
 pub async fn read(root: &Path, request: GitDiffRequest) -> Result<GitDiff, GitDiffError> {

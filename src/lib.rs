@@ -81,6 +81,8 @@ mod tool_call_application;
 #[cfg(feature = "standalone")]
 pub mod tool_runtime;
 #[cfg(feature = "standalone")]
+pub mod workbench_access;
+#[cfg(feature = "standalone")]
 pub mod workspace;
 #[cfg(feature = "standalone")]
 pub mod workspace_changes;

@@ -13,6 +13,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Maximum expanded prompt sent by a local workbench turn, including piped input.
+pub const MAX_MODEL_INPUT_BYTES: usize = 1024 * 1024;
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -282,7 +285,7 @@ impl RunRequest {
                 "职责不能为空或过长"
             );
             ensure!(
-                !task.prompt.trim().is_empty() && task.prompt.len() <= 100_000,
+                !task.prompt.trim().is_empty() && task.prompt.len() <= MAX_MODEL_INPUT_BYTES,
                 "任务内容为空或过长"
             );
             ensure!(
@@ -616,7 +619,7 @@ pub const SEND_CHAT_TURN_COMMAND: &str = "engine.send_chat_turn.v1";
 ///
 /// Identity fields are stable ids. Display names are not part of this command
 /// and must not be used to decide session ownership.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendChatTurn {
     pub session_id: SessionId,
     pub agent_id: AgentId,
@@ -625,6 +628,12 @@ pub struct SendChatTurn {
     pub expected_last_turn_id: TurnId,
     pub message: String,
     pub idempotency_key: String,
+    #[serde(default)]
+    pub write_scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_commands: Option<bool>,
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 /// The turn created or replayed by [`SendChatTurn`], not the whole legacy run.
@@ -756,13 +765,23 @@ pub fn tool_free_chat_prefix(messages: &[Value]) -> bool {
 }
 
 pub fn send_chat_turn_hash(command: &SendChatTurn) -> Result<String> {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "command": SEND_CHAT_TURN_COMMAND,
         "session_id": command.session_id.0,
         "agent_id": command.agent_id.0,
         "expected_last_turn_id": command.expected_last_turn_id.0,
         "message": command.message,
     });
+    // Keep the legacy digest stable when the caller inherits the previous mode.
+    if let Some(scopes) = &command.write_scopes {
+        payload["write_scopes"] = serde_json::to_value(scopes)?;
+    }
+    if let Some(shell) = command.allow_commands {
+        payload["allow_commands"] = shell.into();
+    }
+    if let Some(role) = &command.role {
+        payload["role"] = role.clone().into();
+    }
     let digest = sha2::Sha256::digest(serde_json::to_vec(&payload)?);
     Ok(format!("{digest:x}"))
 }

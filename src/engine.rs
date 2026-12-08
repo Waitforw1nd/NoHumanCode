@@ -1053,6 +1053,25 @@ impl Engine {
         !self.active.lock().unwrap().is_empty()
     }
 
+    /// Export can include several routes. Scrub all configured primary and pool keys.
+    pub fn scrub_transcript(&self, text: &str) -> Result<String> {
+        let mut keys = Vec::new();
+        for route in self.store.settings()?.into_iter().flat_map(|s| s.routes) {
+            let env = route
+                .key_env
+                .as_ref()
+                .and_then(|name| std::env::var(name).ok())
+                .unwrap_or_default();
+            keys.extend(crate::key_pool::credentials(&route, &env)?);
+            for key in [route_secret_id(&route.id), route.id.clone()] {
+                if let Some(value) = self.store.secret(&key)? {
+                    keys.push(value);
+                }
+            }
+        }
+        Ok(secrets::CredentialSet::new(keys).scrub(text))
+    }
+
     pub fn host_config(
         &self,
     ) -> Result<
@@ -1091,6 +1110,28 @@ impl Engine {
             self.key_slots.lock().unwrap().clear();
         }
         Ok(result)
+    }
+
+    pub async fn change_workbench_model(
+        &self,
+        project: &ProjectId,
+        route: &str,
+        model: &str,
+    ) -> Result<Route> {
+        let _gate = self.gate.lock().await;
+        ensure!(
+            !self.is_busy()
+                && self.slots.available_permits() == *self.slot_capacity.lock().unwrap(),
+            "Wait for active calls before changing models"
+        );
+        self.store.change_workbench_model(
+            &NetworkSubject {
+                kind: NetworkSubjectKind::Route,
+                id: route.to_owned(),
+                project_id: Some(project.clone()),
+            },
+            model,
+        )
     }
 
     pub async fn configure(&self, settings: Settings) -> Result<()> {
@@ -1178,7 +1219,7 @@ impl Engine {
         operation
             .run(async {
                 let _gate = self.gate.lock().await;
-                self.start_locked(request, None)
+                self.start_locked(request, None).await
             })
             .await
     }
@@ -1200,22 +1241,31 @@ impl Engine {
                         IdempotencyReplay::LegacyRun(run) => Ok(run),
                     };
                 }
-                self.start_locked(request, Some((key, request_hash)))
+                self.start_locked(request, Some((key, request_hash))).await
             })
             .await
     }
 
-    fn start_locked(
+    async fn start_locked(
         self: &Arc<Self>,
         request: RunRequest,
         idempotency: Option<(&str, String)>,
     ) -> Result<Run> {
         let project = self.selected_project()?;
         let revision = self.project_config(&project)?.revision;
-        self.start_project_locked(request, idempotency, project, revision)
+        self.start_project_locked(request, idempotency, project, revision, None)
+            .await
     }
 
     pub async fn start_in_project(self: &Arc<Self>, command: StartInProject) -> Result<Run> {
+        self.start_in_project_mode(command, None).await
+    }
+
+    pub async fn start_in_project_mode(
+        self: &Arc<Self>,
+        command: StartInProject,
+        mode: Option<crate::workbench_access::WorkbenchMode>,
+    ) -> Result<Run> {
         let operation = self
             .store
             .execution_operation(self.shutdown_requested.clone())?;
@@ -1230,6 +1280,12 @@ impl Engine {
                     command.expected_config_revision,
                     &command.request,
                 ))?);
+                let hash = match mode {
+                    Some(mode) => {
+                        crate::workspace_changes::digest(&serde_json::to_vec(&(hash, mode))?)
+                    }
+                    None => hash,
+                };
                 if let Some(replay) = self
                     .store
                     .idempotency_replay(&command.idempotency_key, &hash)?
@@ -1246,17 +1302,20 @@ impl Engine {
                     Some((&command.idempotency_key, hash)),
                     command.project_id,
                     command.expected_config_revision,
+                    mode,
                 )
+                .await
             })
             .await
     }
 
-    fn start_project_locked(
+    async fn start_project_locked(
         self: &Arc<Self>,
         mut request: RunRequest,
         idempotency: Option<(&str, String)>,
         project_id: ProjectId,
         revision: u64,
+        mode: Option<crate::workbench_access::WorkbenchMode>,
     ) -> Result<Run> {
         self.ensure_accepting()?;
         let config = self.project_config(&project_id)?;
@@ -1323,7 +1382,7 @@ impl Engine {
                 .unwrap()
                 .clone();
             self.key(&route)?;
-            let system = build_system_prompt(&spec, &workspace)?;
+            let system = build_system_prompt_async(&spec, &workspace).await?;
             let messages = vec![
                 NeutralMessage::system(system),
                 NeutralMessage::user_text(&spec.prompt),
@@ -1418,6 +1477,7 @@ impl Engine {
             },
             key,
             revision,
+            mode,
         )?;
         if committed.id != turn.id {
             let session = self.store.session(&committed.session_id)?;
@@ -1434,26 +1494,44 @@ impl Engine {
         self: &Arc<Self>,
         command: SendChatTurn,
     ) -> Result<ChatTurnReceipt> {
+        self.send_chat_turn_in_mode(command, None).await
+    }
+
+    pub async fn send_chat_turn_in_mode(
+        self: &Arc<Self>,
+        command: SendChatTurn,
+        mode: Option<crate::workbench_access::WorkbenchMode>,
+    ) -> Result<ChatTurnReceipt> {
         let operation = self
             .store
             .execution_operation(self.shutdown_requested.clone())?;
         operation
             .run(async {
                 let _gate = self.gate.lock().await;
-                self.send_chat_turn_locked(command)
+                self.send_chat_turn_locked(command, mode).await
             })
             .await
     }
 
-    fn send_chat_turn_locked(self: &Arc<Self>, command: SendChatTurn) -> Result<ChatTurnReceipt> {
+    async fn send_chat_turn_locked(
+        self: &Arc<Self>,
+        command: SendChatTurn,
+        mode: Option<crate::workbench_access::WorkbenchMode>,
+    ) -> Result<ChatTurnReceipt> {
         self.ensure_accepting()?;
-        if command.message.trim().is_empty() || command.message.len() > 100_000 {
+        if command.message.trim().is_empty()
+            || command.message.len() > crate::domain::MAX_MODEL_INPUT_BYTES
+        {
             return Err(ChatTurnError::InvalidInput.into());
         }
         if secrets::validate_idempotency_key(&command.idempotency_key).is_err() {
             return Err(ChatTurnError::InvalidInput.into());
         }
-        let request_hash = send_chat_turn_hash(&command)?;
+        let hash = send_chat_turn_hash(&command)?;
+        let request_hash = match mode {
+            Some(mode) => crate::workspace_changes::digest(&serde_json::to_vec(&(hash, mode))?),
+            None => hash,
+        };
         if let Some(replay) = self
             .store
             .idempotency_replay(&command.idempotency_key, &request_hash)?
@@ -1550,19 +1628,12 @@ impl Engine {
         let created = now();
         let legacy_id = id();
         let turn_id = TurnId(id());
-        let legacy = Task {
+        let mut legacy = Task {
             id: legacy_id.clone(),
             run_id: session.legacy_run_id.clone(),
             spec: TaskSpec {
-                name: previous.spec.name.clone(),
-                role: previous.spec.role.clone(),
-                route_id: previous.spec.route_id.clone(),
                 prompt: command.message.clone(),
-                depends_on: vec![],
-                write_scopes: previous.spec.write_scopes.clone(),
-                tools: previous.spec.tools,
-                allow_commands: previous.spec.allow_commands,
-                max_rounds: previous.spec.max_rounds,
+                ..previous.spec.clone()
             },
             route: effective_route,
             workspace: previous.workspace.clone(),
@@ -1574,6 +1645,25 @@ impl Engine {
             created_at: created,
             updated_at: created,
         };
+        let (access, _, managed) = crate::workbench_access::continuation(
+            &self.store.db.lock().unwrap(),
+            &command,
+            &previous.spec,
+            mode,
+        )?;
+        access.apply(&mut legacy.spec);
+        let config = self.project_config(&session.project_id)?;
+        if !config.config.permits(&legacy.spec, true) {
+            return Err(ChatTurnError::InvalidInput.into());
+        }
+        if managed
+            && let Some(first) = legacy.messages.first_mut()
+            && first.role == crate::messages::NeutralRole::System
+        {
+            *first = NeutralMessage::system(
+                build_system_prompt_async(&legacy.spec, &legacy.workspace).await?,
+            );
+        }
         self.scope_conflicts(std::slice::from_ref(&legacy))?;
         let task = TurnTask {
             id: TaskId(legacy_id),
@@ -1597,80 +1687,9 @@ impl Engine {
             updated_at: created,
         };
         let worker = self.reserve_task_worker(&legacy.id)?;
-        let receipt = match self.store.append_chat_turn_authorized(
-            &turn,
-            &task,
-            &legacy,
-            &command.idempotency_key,
-            &command.expected_last_turn_id,
-        ) {
-            Ok(receipt) => receipt,
-            Err(error)
-                if matches!(
-                    previous.status.as_str(),
-                    "interrupted" | "failed" | "cancelled"
-                ) && error.downcast_ref::<ChatTurnError>().is_some_and(|e| {
-                    matches!(
-                        e,
-                        ChatTurnError::SessionBusy
-                            | ChatTurnError::UnsupportedSession
-                            | ChatTurnError::PredecessorChanged
-                    )
-                }) =>
-            {
-                for record in self.store.approvals_for_task(&previous.id)? {
-                    if matches!(record.status, ApprovalStatus::Pending)
-                        || matches!(record.execution_state, approval::ExecutionState::Claimed)
-                    {
-                        return Err(ChatTurnError::UnresolvedEffects.into());
-                    }
-                }
-                for change in self.store.workspace_changes_for_task(&previous.id)? {
-                    if matches!(change.state, ChangeState::Prepared)
-                        || change.restore_state == "claimed"
-                    {
-                        return Err(ChatTurnError::UnresolvedEffects.into());
-                    }
-                }
-                let committed = self.store.commit_turn(
-                    &turn,
-                    std::slice::from_ref(&task),
-                    Some(&command.idempotency_key),
-                    std::slice::from_ref(&legacy),
-                )?;
-                let replayed = committed.id != turn.id;
-                if !replayed {
-                    let mut db = self.store.db.lock().unwrap();
-                    let tx =
-                        db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    self.store.execution_fence(&tx)?;
-                    let config = crate::project_config::config_tx(&tx, &turn.project_id)?;
-                    crate::project_config::bind_task_tx(
-                        &tx,
-                        &legacy,
-                        &turn.project_id,
-                        config.revision,
-                    )?;
-                    crate::network_authorization::bind_task_tx(&tx, &legacy)?;
-                    self.store.commit_execution_tx(tx)?;
-                }
-                let final_task = if replayed {
-                    self.store
-                        .turn_tasks(&committed.id)?
-                        .into_iter()
-                        .next()
-                        .ok_or(ChatTurnError::NotFound)?
-                } else {
-                    task
-                };
-                ChatTurnReceipt {
-                    turn: committed,
-                    task: final_task,
-                    replayed,
-                }
-            }
-            Err(error) => return Err(error),
-        };
+        let receipt = self
+            .store
+            .append_chat_turn_authorized(&turn, &task, &legacy, &command, mode)?;
         if !receipt.replayed {
             self.launch(legacy, worker);
         }
@@ -2257,6 +2276,21 @@ fn same_workspace(a: &str, b: &str) -> bool {
 /// Build an engineering-grade Coding Agent system prompt with workspace, Git,
 /// top-level tree, project instructions (`AGENTS.md` / `CLAUDE.md`), and tool methodology.
 pub fn build_system_prompt(spec: &TaskSpec, workspace: &str) -> Result<String> {
+    // Keep synchronous library callers usable even inside a running Tokio runtime.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(build_system_prompt_async(spec, workspace))
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("system prompt worker failed"))?
+    })
+}
+
+pub async fn build_system_prompt_async(spec: &TaskSpec, workspace: &str) -> Result<String> {
     let root = Path::new(workspace);
     let scopes_json = serde_json::to_string(&spec.write_scopes)?;
     let os_name = if cfg!(windows) {
@@ -2288,7 +2322,7 @@ pub fn build_system_prompt(spec: &TaskSpec, workspace: &str) -> Result<String> {
         prompt.push('\n');
     }
 
-    if let Some(git_summary) = collect_git_summary(root) {
+    if let Some(git_summary) = collect_git_summary(root).await {
         prompt.push_str("\n## Git Status Snapshot\n");
         prompt.push_str(&git_summary);
         prompt.push('\n');
@@ -2340,40 +2374,13 @@ fn collect_top_level_entries(root: &Path) -> Option<String> {
     Some(items.join(", "))
 }
 
-fn collect_git_summary(root: &Path) -> Option<String> {
+async fn collect_git_summary(root: &Path) -> Option<String> {
     if !root.join(".git").exists() {
         return None;
     }
-    let git_exe = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(if cfg!(windows) { "git.exe" } else { "git" }))
-            .find(|candidate| candidate.is_file() && !candidate.starts_with(root))
-    })?;
-
-    let run_git = |args: &[&str]| -> Option<String> {
-        let mut cmd = std::process::Command::new(&git_exe);
-        cmd.current_dir(root)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .args(["--no-pager"])
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd.output().ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-
-    let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let status = run_git(&["status", "--short"]).unwrap_or_default();
+    let snapshot = crate::git_diff::prompt_status(root).await.ok()?;
+    let (header, status) = snapshot.split_once('\n').unwrap_or((&snapshot, ""));
+    let branch = header.trim_start_matches("## ").trim();
     let mut out = format!("- Branch: `{branch}`");
     if status.is_empty() {
         out.push_str("\n- Working tree: clean");
@@ -2400,9 +2407,18 @@ fn load_project_instructions(root: &Path) -> Option<String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&candidate) else {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(&candidate) else {
             continue;
         };
+        let mut bytes = Vec::new();
+        if file
+            .take(PROJECT_INSTRUCTION_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
         let truncated = bytes.len() > PROJECT_INSTRUCTION_MAX_BYTES;
         let slice = &bytes[..bytes.len().min(PROJECT_INSTRUCTION_MAX_BYTES)];
         let text = match std::str::from_utf8(slice) {
