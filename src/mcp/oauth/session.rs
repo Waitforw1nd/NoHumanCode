@@ -48,6 +48,13 @@ impl Grant {
     }
 }
 
+pub(in crate::mcp) fn usable_for_login(raw: &str) -> bool {
+    Grant::decode(raw).is_ok_and(|grant| {
+        !grant.access_token.is_empty()
+            && (grant.expired().is_ok_and(|expired| !expired) || grant.refresh_token.is_some())
+    })
+}
+
 pub(super) fn save_login(
     store: &Store,
     binding: &Binding,

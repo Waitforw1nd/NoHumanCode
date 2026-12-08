@@ -1,5 +1,5 @@
 use super::*;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use windows_sys::Win32::System::{
     Console::{
         CTRL_C_EVENT, GenerateConsoleCtrlEvent, GetConsoleProcessList, SetConsoleCtrlHandler,
@@ -133,10 +133,16 @@ async fn scenario(repl: bool) {
         }
         tokio::time::timeout(Duration::from_secs(15), async {
             while calls.lock().unwrap().iter().filter(|q| **q == SLOW).count() <= index {
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "CLI exited before dispatch"
-                );
+                if let Some(status) = child.try_wait().unwrap() {
+                    let mut detail = String::new();
+                    if let Some(mut stream) = child.stderr.take() {
+                        stream.read_to_string(&mut detail).await.unwrap();
+                    }
+                    if let Some(mut stream) = child.stdout.take() {
+                        stream.read_to_string(&mut detail).await.unwrap();
+                    }
+                    panic!("CLI exited before dispatch ({status}): {detail}");
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })

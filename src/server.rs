@@ -1636,12 +1636,21 @@ async fn select_project(
             .await?,
     ))
 }
+fn validate_http_run_prompt_lengths(request: &RunRequest) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        request.tasks.iter().all(|t| t.prompt.len() <= 100_000),
+        "任务内容为空或过长"
+    );
+    Ok(())
+}
+
 async fn start_project(
     State(app): State<App>,
     id: std::result::Result<Path<String>, PathRejection>,
     headers: HeaderMap,
     ContractJson(StrictObject(body)): ContractJson<StrictObject<StartProjectBody>>,
 ) -> Result<Json<Run>> {
+    validate_http_run_prompt_lengths(&body.request)?;
     Ok(Json(
         app.engine
             .start_in_project(StartInProject {
@@ -1798,6 +1807,9 @@ async fn post_session_turn(
     let receipt = app
         .engine
         .send_chat_turn(SendChatTurn {
+            write_scopes: None,
+            allow_commands: None,
+            role: None,
             session_id: SessionId(session_id),
             agent_id: AgentId(body.agent_id),
             expected_last_turn_id: TurnId(body.expected_last_turn_id),
@@ -1847,6 +1859,7 @@ async fn start(
     headers: HeaderMap,
     ContractJson(body): ContractJson<RunRequest>,
 ) -> Result<Json<Run>> {
+    validate_http_run_prompt_lengths(&body)?;
     let run = match idempotency_key(&headers)? {
         Some(key) => app.engine.start_idempotent(body, &key).await?,
         None => app.engine.start(body).await?,

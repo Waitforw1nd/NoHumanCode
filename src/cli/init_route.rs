@@ -410,6 +410,7 @@ pub(super) async fn run_init(
 
 pub(super) async fn ensure_route_ready(
     engine: &Arc<Engine>,
+    project: &coda::domain::ProjectId,
     requested_route: Option<&str>,
     model_override: Option<&str>,
 ) -> Result<Route, Failure> {
@@ -466,24 +467,12 @@ pub(super) async fn ensure_route_ready(
         return Ok(route);
     }
 
-    if let Some(new_model) = model_override {
-        let current_model = settings
-            .routes
-            .iter()
-            .find(|r| r.id == target_id)
-            .map(|r| r.model.as_str())
-            .unwrap_or_default();
-        if current_model != new_model {
-            if let Some(route) = settings.routes.iter_mut().find(|r| r.id == target_id) {
-                route.model = new_model.trim().to_owned();
-            }
-            engine
-                .configure(settings.clone())
-                .await
-                .map_err(|e| Failure::custom("config_error", format!("切换模型失败: {e}")))?;
-        }
+    if let Some(model) = model_override {
+        return engine
+            .change_workbench_model(project, &target_id, model.trim())
+            .await
+            .map_err(|e| Failure::custom("model_switch_failed", e.to_string()));
     }
-
     settings
         .routes
         .into_iter()

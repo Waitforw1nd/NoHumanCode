@@ -327,6 +327,67 @@ async fn oauth_login_refresh_rotation_denial_and_workspace_isolation() {
         .await
         .unwrap();
     assert_eq!(f.traffic.lock().unwrap().grants.len(), 1);
+    // Inspection reads the workspace-bound grant without refreshing it or contacting the server.
+    for (workspace, expected) in [
+        ("project", "OAuth authorized"),
+        ("neighbor", "OAuth login required"),
+    ] {
+        let output = f
+            .command(root, workspace, &["--json", "mcp", "list"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_private(&text);
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            report["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["authentication"] == expected),
+            "{text}"
+        );
+    }
+    {
+        // An active Host owns the writable credential vault. Other transports still probe.
+        let _host = coda::store::Store::open(&root.join("data/coda.sqlite3")).unwrap();
+        let diagnostic = f
+            .command(root, "project", &["--json", "doctor"])
+            .output()
+            .await
+            .unwrap();
+        let view: Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+        assert_eq!(view["instance_lock"], "active", "{view}");
+        assert_eq!(view["database"]["integrity"], "ok");
+        let file = root.join("project/.mcp.json");
+        let fixture =
+            super::session_utilities::mcp_fixture::server("session_utilities::probe_stdio_fixture");
+        std::fs::write(&file, json!({"mcpServers":{"local":fixture}}).to_string()).unwrap();
+        let result = f
+            .command(root, "project", &["--json", "mcp", "list", "--probe"])
+            .output()
+            .await
+            .unwrap();
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let rows = report["servers"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "local" && r["tool_count"] == 1),
+            "{report}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "demo" && r["probe"] == "credential store unavailable"),
+            "{report}"
+        );
+        std::fs::remove_file(file).unwrap();
+    }
     assert!(
         f.ask(root, "neighbor", true)
             .await

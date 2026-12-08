@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REGISTRY_ENV: &str = "CODA_MCP_HTTP_SERVERS";
+pub(super) const REGISTRY_ENV: &str = "CODA_MCP_HTTP_SERVERS";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

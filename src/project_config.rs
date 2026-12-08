@@ -28,6 +28,13 @@ pub struct ProjectConfigSnapshot {
     pub config: ProjectConfig,
     pub permission_digest: String,
 }
+
+impl ProjectConfigSnapshot {
+    /// Registering a directory or setting its budget does not configure its coding permissions.
+    pub fn has_initial_defaults(&self) -> bool {
+        self.revision == 1 && self.config == ProjectConfig::default()
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectSelection {

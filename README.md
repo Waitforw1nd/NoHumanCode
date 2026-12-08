@@ -70,14 +70,32 @@ coda chat --resume <session_or_run_id>
 # 单次执行编码任务（同样支持 -y 自动审批、-c / --continue 跨调用续接与 @ 内联引用）
 coda ask -y "解释 @src/lib.rs:1-38 并梳理 @src/ 目录职责"
 coda ask -c "基于刚才的分析补充边界单元测试并运行验证"
+
+# 在当前目录续聊；把文本管道与问题一起交给单次任务
+coda -c
+git diff | coda --json -p "解释这些改动"
+coda ask -
+
+# 对工作树或相对于分支的已提交变更做只读审查
+coda review
+coda review --base main "重点看错误处理"
+
+# 只读检查配置；按需连接 MCP 服务核对工具数
+coda --json doctor
+coda mcp list
+coda mcp list --probe
 ```
 
 #### 内联上下文引用与 REPL 斜杠命令
 
 - **内联工作区引用**：在提问中直接写入 `@path/to/file`、`@path/to/file:start-end`（精确行范围）或 `@dir/`（目录清单），自动安全解析并注入带行号的 `<context_files>` 上下文。
 - **交互式斜杠命令**（支持行尾 `\` 多行续行输入与思维链 `💭` 实时流式展示）：
-  - `/sessions` & `/resume <id>`：列出当前项目近期会话并即时切换续接
-  - `/diff` & `/undo`：查看工作区 Git 状态/变更统计与一键回滚最近一轮文件修改
+  - 输入 `/` 搜索命令，方向键选择，Tab 补全，Esc 收起；`/help` 显示同一份指令表。
+  - `/sessions`、`/resume [标题或 ID]`、`/rename <标题>` 管理本工程会话。交互终端可选择同名结果。`/fork [名字]` 复制已结束回合的历史与清单，两条会话共享工作目录。
+  - `/diff [文件]`、`/diff --staged [文件]`、`/diff --base <分支> [文件]` 和 `/diff --all` 查看差异。`/review [--base <分支>]` 用只读工具审查。`/undo` 回滚最近一轮可恢复的文件修改。
+  - `/plan [on|off|需求]` 切换当前会话的规划模式，`/permissions` 列出实际权限，`/context` 查看当前窗口估算与最近一次接口输入用量。
+  - `/mcp [list [--probe]]` 列出启停及登录状态。`/copy [N]` 从最新回复倒数复制，`/export [文件]` 导出脱敏 Markdown。
+  - `/init` 结合工程实际生成 AGENTS.md，写入走文件差异审批；覆盖已有文件要显式输入 `/init --force`。终端的 `coda init` 配置模型路由。
   - `/checkpoint`、`/checkpoints` & `/restore <checkpoint_id>`：创建、列举并随时精确恢复持久化快照检查点
   - `/todos`：查看当前会话持久化的多步任务进度清单（跨 `coda ask -c` 与重启自动保持）
   - `/routes` & `/route <id>`：查看已配置模型路由列表并一键切换活跃路由
@@ -85,6 +103,8 @@ coda ask -c "基于刚才的分析补充边界单元测试并运行验证"
   - `/status` / `/model <name>` / `/auto` / `/new`：查看会话与 Token 用量统计、**保留当前对话上下文无缝切换模型**、切换自动审批或开启新会话
 
 ### 4. 启动本地 HTTP/SSE Host 服务（供脚本或远程客户端调用）
+
+裸 `coda` 启动本地 Host。`-p` 可与 `-c`、顶层 `--json`、`--workspace` 和 `--data-dir` 组合。单次任务最多读取 512 KiB 管道输入，超限会标明截断；成功时 JSON 保留输出、用量和任务、运行、会话 ID。
 
 ```powershell
 coda serve --port 3090 --data-dir .coda-data --workspace .

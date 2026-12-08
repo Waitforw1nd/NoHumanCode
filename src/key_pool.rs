@@ -47,7 +47,7 @@ pub(crate) struct SelectedKey {
     member: Member,
 }
 
-fn credentials(route: &Route, primary: &str) -> Result<Vec<String>, NetworkError> {
+pub(crate) fn credentials(route: &Route, primary: &str) -> Result<Vec<String>, NetworkError> {
     let mut keys = vec![primary.to_owned()];
     keys.extend(alternates(&route.id, &route.base_url)?);
     Ok(keys)

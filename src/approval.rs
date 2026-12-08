@@ -201,6 +201,9 @@ pub fn evaluate(task: &crate::domain::Task, tool_name: &str) -> PolicyDecision {
                 PolicyDecision::RequireApproval
             }
         }
+        ToolEffect::ExecCommand if !task.spec.allow_commands => PolicyDecision::Deny {
+            reason: "Shell commands are disabled for this task",
+        },
         ToolEffect::ExecCommand => PolicyDecision::RequireApproval,
         ToolEffect::Unknown => PolicyDecision::Deny {
             reason: "未分类工具拒绝执行",

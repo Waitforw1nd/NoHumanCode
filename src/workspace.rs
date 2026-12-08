@@ -48,6 +48,13 @@ pub fn clear_todo_cache_for_run(run_id: &str) {
     guard.remove(run_id);
 }
 
+pub(crate) fn set_session_todos(run_id: &str, todos: Vec<TodoItem>) {
+    todo_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(run_id.to_owned(), todos);
+}
+
 pub fn todos_for_task(task: &Task) -> Vec<TodoItem> {
     {
         let guard = todo_store().lock().unwrap_or_else(|e| e.into_inner());

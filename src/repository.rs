@@ -838,10 +838,19 @@ impl<'a> Repository<'a> {
 
     pub fn turns_for_session(&self, session_id: &SessionId) -> Result<Vec<Turn>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,session_id,project_id,status,request_hash,idempotency_key,created_at,updated_at FROM turns WHERE session_id=?1 ORDER BY created_at, id",
+            "SELECT t.id,t.session_id,t.project_id,t.status,t.request_hash,t.idempotency_key,t.created_at,t.updated_at,MIN(e.seq) \
+             FROM turns t LEFT JOIN events e ON e.turn_id=t.id AND e.session_id=t.session_id \
+             WHERE t.session_id=?1 GROUP BY t.id ORDER BY MIN(e.seq)",
         )?;
-        let rows = stmt.query_map([&session_id.0], turn_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut rows = stmt.query([&session_id.0])?;
+        let mut turns = Vec::new();
+        while let Some(row) = rows.next()? {
+            if row.get::<_, Option<i64>>(8)?.is_none() {
+                return Err(ChatTurnError::CorruptState.into());
+            }
+            turns.push(turn_row(row)?);
+        }
+        Ok(turns)
     }
 
     pub fn latest_committed_turn(&self, session_id: &SessionId) -> Result<Option<Turn>> {
@@ -1641,7 +1650,14 @@ mod tests {
             data: json!({"status":"queued"}),
             at: 1,
         };
-        Repository::commit_turn(&tx, &turn, &[ttask], Some("k1"), &opening).unwrap();
+        Repository::commit_turn(
+            &tx,
+            &turn,
+            std::slice::from_ref(&ttask),
+            Some("k1"),
+            &opening,
+        )
+        .unwrap();
         tx.commit().unwrap();
 
         let repo = Repository::new(&db);
@@ -1657,6 +1673,35 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        // Two turns can finish in the same second. UUID lexical order is not transcript order.
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO tasks VALUES('task2','run','{}')", [])
+            .unwrap();
+        let next = Turn {
+            id: TurnId("earlier-lexically".into()),
+            idempotency_key: None,
+            ..turn
+        };
+        let next_task = TurnTask {
+            id: TaskId("task2".into()),
+            legacy_task_id: "task2".into(),
+            turn_id: next.id.clone(),
+            ..ttask
+        };
+        let next_open = Event {
+            turn_id: Some(next.id.0.clone()),
+            task_id: "task2".into(),
+            ..opening
+        };
+        Repository::commit_turn(&tx, &next, &[next_task], None, &next_open).unwrap();
+        tx.commit().unwrap();
+        let actual = Repository::new(&db)
+            .turns_for_session(&SessionId("sess".into()))
+            .unwrap();
+        assert_eq!(
+            actual.iter().map(|t| t.id.0.as_str()).collect::<Vec<_>>(),
+            ["turn1", "earlier-lexically"]
         );
     }
 }

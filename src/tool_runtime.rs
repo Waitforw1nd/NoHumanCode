@@ -279,6 +279,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_only_turn_denies_writes_commands_and_mcp_even_if_called_directly() {
+        use crate::approval::PolicyDecision;
+        let temp = tempfile::tempdir().unwrap();
+        let mut task = sample_task(&temp.path().to_string_lossy());
+        task.spec.write_scopes.clear();
+        task.spec.allow_commands = false;
+        let runtime = ToolRuntime::builtin().unwrap();
+        for name in [
+            "write_file",
+            "edit_file",
+            "computer_save_as",
+            "run_command",
+            "mcp__demo__write",
+        ] {
+            assert!(matches!(
+                crate::store::evaluate_tool_policy(&task, name),
+                PolicyDecision::Deny { .. }
+            ));
+            assert!(runtime.acquire(&task, name, || Ok(())).is_err());
+        }
+        for name in [
+            "todo_read",
+            "todo_write",
+            "read_file",
+            "explore_files",
+            "search_files",
+            "glob_files",
+        ] {
+            assert_eq!(
+                crate::store::evaluate_tool_policy(&task, name),
+                PolicyDecision::Allow
+            );
+        }
+        let write = json!({"path":"denied.txt","content":"not written"});
+        assert!(
+            crate::workspace::execute(&task, "write_file", &write)
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::workspace::execute(&task, "run_command", &json!({"command":"echo blocked"}))
+                .await
+                .is_err()
+        );
+        assert!(!temp.path().join("denied.txt").exists());
+        task.spec.write_scopes = vec!["*".into()];
+        task.spec.allow_commands = true;
+        assert!(runtime.acquire(&task, "write_file", || Ok(())).is_ok());
+        assert_eq!(
+            crate::store::evaluate_tool_policy(&task, "run_command"),
+            PolicyDecision::RequireApproval
+        );
+    }
+
+    #[tokio::test]
     async fn definitions_and_direct_execution_respect_toggles() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("hello.txt"), "peach").unwrap();

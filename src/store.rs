@@ -1151,6 +1151,41 @@ impl Store {
         Ok(())
     }
 
+    /// Chat runs in one project, including old sessions outside the global recent-runs list.
+    pub fn project_chat_cursors(&self, id: &ProjectId) -> Result<Vec<(String, i64)>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT s.legacy_run_id, COALESCE((
+                SELECT max(e.seq) FROM tasks t JOIN events e ON e.task_id=t.id
+                WHERE t.run_id=s.legacy_run_id
+             ),0) FROM sessions s WHERE s.project_id=?1 AND s.kind='chat'",
+        )?;
+        Ok(stmt
+            .query_map([&id.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn rename_session(&self, id: &SessionId, title: &str) -> Result<()> {
+        let title = secrets::safe_metadata_text("session_title", title.trim())?;
+        anyhow::ensure!(title.chars().count() <= 200, "会话标题不能超过 200 个字符");
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let session = repository::Repository::new(&tx).session(id)?;
+        tx.execute(
+            "UPDATE sessions SET title=?1, updated_at=?2 WHERE id=?3",
+            params![title, now(), id.0],
+        )?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE runs SET title=?1 WHERE id=?2",
+                params![title, session.legacy_run_id]
+            )? == 1,
+            "会话关联的运行不存在"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn session(&self, id: &SessionId) -> Result<Session> {
         repository::Repository::new(&self.db.lock().unwrap()).session(id)
     }
@@ -1204,7 +1239,7 @@ impl Store {
     }
 
     pub fn commit_turn_bundle(&self, bundle: TurnBundle<'_>, key: Option<&str>) -> Result<Turn> {
-        self.commit_turn_bundle_inner(bundle, key, None)
+        self.commit_turn_bundle_inner(bundle, key, None, None)
     }
 
     pub(crate) fn commit_turn_bundle_in_project(
@@ -1212,8 +1247,9 @@ impl Store {
         bundle: TurnBundle<'_>,
         key: Option<&str>,
         revision: u64,
+        mode: Option<crate::workbench_access::WorkbenchMode>,
     ) -> Result<Turn> {
-        self.commit_turn_bundle_inner(bundle, key, Some(revision))
+        self.commit_turn_bundle_inner(bundle, key, Some(revision), mode)
     }
 
     fn commit_turn_bundle_inner(
@@ -1221,6 +1257,7 @@ impl Store {
         bundle: TurnBundle<'_>,
         key: Option<&str>,
         project_revision: Option<u64>,
+        mode: Option<crate::workbench_access::WorkbenchMode>,
     ) -> Result<Turn> {
         let TurnBundle {
             project,
@@ -1276,10 +1313,38 @@ impl Store {
         if let Some(existing) = self.commit_turn_in_tx(&tx, turn, tasks, key, legacy_tasks)? {
             return Ok(existing);
         }
+        if let Some(mode) = mode {
+            let [task] = legacy_tasks else {
+                return Err(ChatTurnError::InvalidInput.into());
+            };
+            if session.kind != SessionKind::Chat {
+                return Err(ChatTurnError::InvalidInput.into());
+            }
+            let config = crate::project_config::config_tx(&tx, &project.id)?;
+            let mut state = crate::workbench_access::SessionAccess::from_project(&config.config);
+            if mode == crate::workbench_access::WorkbenchMode::StandaloneReview {
+                state.act = crate::workbench_access::TurnAccess::from_spec(&task.spec);
+            }
+            if state.turn(mode)? != crate::workbench_access::TurnAccess::from_spec(&task.spec) {
+                return Err(ChatTurnError::InvalidInput.into());
+            }
+            state.transition(mode);
+            state.save(&tx, &session.id)?;
+        }
         if let Some(revision) = project_revision {
             for task in legacy_tasks {
                 crate::project_config::bind_task_tx(&tx, task, &project.id, revision)?;
-                crate::network_authorization::bind_task_tx(&tx, task)?;
+                if matches!(
+                    mode,
+                    Some(
+                        crate::workbench_access::WorkbenchMode::StandaloneReview
+                            | crate::workbench_access::WorkbenchMode::Review { .. }
+                    )
+                ) {
+                    crate::network_authorization::bind_review_task_tx(&tx, task)?;
+                } else {
+                    crate::network_authorization::bind_task_tx(&tx, task)?;
+                }
             }
         }
         tx.commit()?;
@@ -1433,11 +1498,154 @@ impl Store {
         repository::Repository::new(&self.db.lock().unwrap()).turns_for_session(id)
     }
 
+    pub fn set_workbench_plan(
+        &self,
+        session: &SessionId,
+        expected: &TurnId,
+        plan: bool,
+    ) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let repo = repository::Repository::new(&tx);
+        let turn = repo
+            .latest_committed_turn(session)?
+            .ok_or(ChatTurnError::NotFound)?;
+        if turn.id != *expected {
+            return Err(ChatTurnError::StalePredecessor.into());
+        }
+        let tasks = repo.turn_tasks(&turn.id)?;
+        let [single] = tasks.as_slice() else {
+            return Err(ChatTurnError::UnsupportedSession.into());
+        };
+        let task = legacy_task_row(&tx, &single.legacy_task_id)?;
+        if matches!(task.status.as_str(), "running" | "queued") {
+            return Err(ChatTurnError::SessionBusy.into());
+        }
+        let mut state =
+            crate::workbench_access::SessionAccess::for_previous(&tx, session, &task.spec)?;
+        state.plan = plan;
+        state.save(&tx, session)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn workbench_session_access(
+        &self,
+        session: &SessionId,
+        previous: &TaskSpec,
+    ) -> Result<crate::workbench_access::SessionAccess> {
+        crate::workbench_access::SessionAccess::for_previous(
+            &self.db.lock().unwrap(),
+            session,
+            previous,
+        )
+    }
+
     pub fn latest_committed_turn(&self, id: &SessionId) -> Result<Option<Turn>> {
         repository::Repository::new(&self.db.lock().unwrap()).latest_committed_turn(id)
     }
 
-    pub(crate) fn chat_continuation_prefix(
+    /// Fork settled history without transferring file changes, approvals or jobs.
+    pub fn fork_chat_session(&self, source: &SessionId, title: Option<&str>) -> Result<Session> {
+        use sha2::{Digest, Sha256};
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let repo = repository::Repository::new(&tx);
+        let origin = repo.session(source)?;
+        anyhow::ensure!(origin.kind == SessionKind::Chat, "只能分叉编程会话");
+        let last = repo
+            .latest_committed_turn(source)?
+            .context("会话没有已提交的回合")?;
+        let entries = repo.turn_tasks(&last.id)?;
+        let [old] = entries.as_slice() else {
+            bail!("不支持分叉多 Agent 回合")
+        };
+        let mut task = legacy_task_row(&tx, &old.legacy_task_id)?;
+        crate::project_config::validate_task_tx(&tx, &task, true, true)?;
+        let prefix = chat_continuation_prefix_tx(&tx, source, &task)?;
+        restore_session_todos(&tx, &task)?;
+        let todos = crate::workspace::todos_for_task(&task);
+        let title = match title {
+            Some(text) => secrets::safe_metadata_text("fork title", text.trim())?,
+            None => {
+                let mut name = origin.title;
+                while name.len() > 493 {
+                    name.pop();
+                }
+                format!("{name} (fork)")
+            }
+        };
+        let stamp = now();
+        let session = Session {
+            id: SessionId(id()),
+            legacy_run_id: id(),
+            title,
+            created_at: stamp,
+            updated_at: stamp,
+            ..origin
+        };
+        let agent = Agent {
+            id: AgentId(id()),
+            session_id: session.id.clone(),
+            created_at: stamp,
+            ..repo.agent(&old.agent_id)?
+        };
+        let turn = Turn {
+            id: TurnId(id()),
+            session_id: session.id.clone(),
+            project_id: session.project_id.clone(),
+            status: LifecycleStatus::Completed,
+            request_hash: format!("{:x}", Sha256::digest(session.id.0.as_bytes())),
+            idempotency_key: None,
+            created_at: stamp,
+            updated_at: stamp,
+        };
+        task.id = id();
+        task.run_id.clone_from(&session.legacy_run_id);
+        task.messages = prefix;
+        task.status = turn.status.as_str().to_owned();
+        task.usage = Value::Null;
+        task.error = None;
+        task.updated_at = stamp;
+        task.created_at = stamp;
+        let baseline = TurnTask {
+            id: TaskId(id()),
+            turn_id: turn.id.clone(),
+            session_id: session.id.clone(),
+            agent_id: agent.id.clone(),
+            legacy_task_id: task.id.clone(),
+            depends_on: vec![],
+            status: turn.status,
+            created_at: stamp,
+            updated_at: stamp,
+        };
+        repo.insert_session(&session)?;
+        if let Some(access) = crate::workbench_access::SessionAccess::read(&tx, source)? {
+            access.save(&tx, &session.id)?;
+        }
+        repo.insert_agent(&agent)?;
+        self.commit_turn_in_tx(&tx, &turn, &[baseline], None, std::slice::from_ref(&task))?;
+        let config = crate::project_config::config_tx(&tx, &session.project_id)?;
+        crate::project_config::bind_task_tx(&tx, &task, &session.project_id, config.revision)?;
+        crate::network_authorization::bind_task_tx(&tx, &task)?;
+        // Compaction can remove the original todo_write call. Keep its materialized value.
+        tx.execute(
+            "INSERT INTO config(id,value) VALUES (?1,?2)",
+            params![
+                format!("fork-todos:{}", task.run_id),
+                serde_json::to_string(&todos)?
+            ],
+        )?;
+        tx.commit()?;
+        crate::workspace::set_session_todos(&task.run_id, todos);
+        Ok(session)
+    }
+
+    pub fn restore_session_todos(&self, task: &Task) -> Result<()> {
+        restore_session_todos(&self.db.lock().unwrap(), task)
+    }
+
+    pub fn chat_continuation_prefix(
         &self,
         session: &SessionId,
         previous: &Task,
@@ -1457,7 +1665,7 @@ impl Store {
         key: &str,
         expected_last_turn_id: &TurnId,
     ) -> Result<ChatTurnReceipt> {
-        self.append_chat_turn_inner(turn, task, legacy_task, key, expected_last_turn_id, false)
+        self.append_chat_turn_inner(turn, task, legacy_task, key, expected_last_turn_id, None)
     }
 
     pub(crate) fn append_chat_turn_authorized(
@@ -1465,10 +1673,17 @@ impl Store {
         turn: &Turn,
         task: &TurnTask,
         legacy_task: &Task,
-        key: &str,
-        expected_last_turn_id: &TurnId,
+        command: &SendChatTurn,
+        mode: Option<crate::workbench_access::WorkbenchMode>,
     ) -> Result<ChatTurnReceipt> {
-        self.append_chat_turn_inner(turn, task, legacy_task, key, expected_last_turn_id, true)
+        self.append_chat_turn_inner(
+            turn,
+            task,
+            legacy_task,
+            &command.idempotency_key,
+            &command.expected_last_turn_id,
+            Some((command, mode)),
+        )
     }
 
     fn append_chat_turn_inner(
@@ -1478,7 +1693,10 @@ impl Store {
         legacy_task: &Task,
         key: &str,
         expected_last_turn_id: &TurnId,
-        authorize: bool,
+        command: Option<(
+            &SendChatTurn,
+            Option<crate::workbench_access::WorkbenchMode>,
+        )>,
     ) -> Result<ChatTurnReceipt> {
         validate_turn_input(turn, std::slice::from_ref(task), Some(key))?;
         let mut db = self.db.lock().unwrap();
@@ -1551,7 +1769,7 @@ impl Store {
         if !same_project_path(&previous_legacy.workspace, &project.root_path) {
             return Err(ChatTurnError::UnsupportedSession.into());
         }
-        if authorize {
+        if command.is_some() {
             crate::project_config::validate_task_tx(&tx, &previous_legacy, true, true)?;
         }
         let configured_route: Option<Route> = tx
@@ -1567,9 +1785,32 @@ impl Store {
                     .into_iter()
                     .find(|route| route.id == previous_legacy.spec.route_id)
             });
-        let prefix = chat_continuation_prefix_tx(&tx, &session.id, &previous_legacy)?;
+        let mut prefix = chat_continuation_prefix_tx(&tx, &session.id, &previous_legacy)?;
+
+        let mut expected = previous_legacy.clone();
+        if let Some((cmd, mode)) = command {
+            let (access, state, managed) =
+                crate::workbench_access::continuation(&tx, cmd, &previous_legacy.spec, mode)?;
+            access.apply(&mut expected.spec);
+            let config = crate::project_config::config_tx(&tx, &session.project_id)?;
+            if !config.config.permits(&expected.spec, true) {
+                return Err(ChatTurnError::InvalidInput.into());
+            }
+            if managed {
+                state.save(&tx, &session.id)?;
+                if let Some(first) = prefix.first_mut()
+                    && first.role == crate::messages::NeutralRole::System
+                    && let Some(system) = legacy_task
+                        .messages
+                        .first()
+                        .filter(|m| m.role == crate::messages::NeutralRole::System)
+                {
+                    first.clone_from(system);
+                }
+            }
+        }
         if !candidate_continues_snapshot(
-            &previous_legacy,
+            &expected,
             legacy_task,
             &command_message(legacy_task),
             &prefix,
@@ -1596,7 +1837,7 @@ impl Store {
         {
             return Err(IdempotencyConflict.into());
         }
-        if authorize {
+        if command.is_some() {
             let config = crate::project_config::config_tx(&tx, &turn.project_id)?;
             crate::project_config::bind_task_tx(
                 &tx,
@@ -1604,7 +1845,20 @@ impl Store {
                 &turn.project_id,
                 config.revision,
             )?;
-            crate::network_authorization::bind_task_tx(&tx, legacy_task)?;
+            if matches!(
+                command,
+                Some((
+                    _,
+                    Some(
+                        crate::workbench_access::WorkbenchMode::Review { .. }
+                            | crate::workbench_access::WorkbenchMode::StandaloneReview
+                    )
+                ))
+            ) {
+                crate::network_authorization::bind_review_task_tx(&tx, legacy_task)?;
+            } else {
+                crate::network_authorization::bind_task_tx(&tx, legacy_task)?;
+            }
         }
         tx.commit()?;
         Ok(ChatTurnReceipt {
@@ -1755,6 +2009,41 @@ impl Store {
             json!({"change_id":id,"path":path,"kind":kind,"state":"prepared"}),
         )?;
         Ok(id)
+    }
+
+    /// Compare the earliest captured preimage in this turn with the current workspace file.
+    pub fn recorded_file_patch(&self, task: &Task, path: &str) -> Result<Option<String>> {
+        use std::io::Read;
+        let Some(change) = self
+            .workspace_changes_for_task(&task.id)?
+            .into_iter()
+            .find(|c| c.path == path && c.state == ChangeState::Finished)
+        else {
+            return Ok(None);
+        };
+        let target =
+            crate::workspace::resolve(std::path::Path::new(&task.workspace), path, false, &[])?;
+        let before = change
+            .before_blob
+            .as_deref()
+            .map(secrets::open)
+            .transpose()?
+            .unwrap_or_default();
+        let mut after = Vec::new();
+        match std::fs::File::open(target) {
+            Ok(file) => {
+                file.take(4 * 1024 * 1024 + 1).read_to_end(&mut after)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        if after.len() > 4 * 1024 * 1024 || before.contains(&0) || after.contains(&0) {
+            return Ok(Some(format!("{path}: binary or too large\n")));
+        }
+        match (std::str::from_utf8(&before), std::str::from_utf8(&after)) {
+            (Ok(a), Ok(b)) => Ok(Some(crate::git_diff::unified_diff(path, a, b, 3))),
+            _ => Ok(Some(format!("{path}: binary file\n"))),
+        }
     }
 
     pub(crate) fn workspace_change_by_id(&self, id: &str) -> Result<PreparedChange> {
@@ -1924,6 +2213,14 @@ impl Store {
         restore_receipt(&self.db.lock().unwrap(), id)
     }
 
+    pub fn last_context_sample(&self, run_id: &str) -> Result<Option<Value>> {
+        let raw: Option<String> = self.db.lock().unwrap().query_row(
+            "SELECT e.data FROM events e JOIN tasks t ON e.task_id=t.id WHERE t.run_id=?1 AND e.kind='unknown:context_sample' ORDER BY e.seq DESC LIMIT 1",
+            [run_id], |row|row.get(0)).optional()?;
+        raw.map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(Into::into)
+    }
     pub fn events(&self, run_id: &str, after: i64) -> Result<Vec<Event>> {
         let db = self.db.lock().unwrap();
         if let Some(session) = repository::Repository::new(&db).session_by_legacy_run(run_id)? {
@@ -2898,6 +3195,30 @@ fn command_message(task: &Task) -> String {
         .unwrap_or_default()
 }
 
+fn restore_session_todos(db: &Connection, task: &Task) -> Result<()> {
+    // Tool receipts survive model-history compaction. A successful empty list also wins.
+    let latest: Option<String> = db.query_row(
+        "SELECT json_extract(data,'$.result.todos') FROM events \
+         WHERE session_id=(SELECT id FROM sessions WHERE legacy_run_id=?1) AND kind='tool_result' \
+         AND json_extract(data,'$.name')='todo_write' AND json_extract(data,'$.origin')='read_completed' \
+         AND json_type(data,'$.result.todos')='array' ORDER BY seq DESC LIMIT 1",
+        [&task.run_id], |r| r.get(0)).optional()?;
+    let snapshot = match latest {
+        Some(value) => Some(value),
+        None => db
+            .query_row(
+                "SELECT value FROM config WHERE id=?1",
+                [format!("fork-todos:{}", task.run_id)],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    if let Some(value) = snapshot {
+        crate::workspace::set_session_todos(&task.run_id, serde_json::from_str(&value)?);
+    }
+    Ok(())
+}
+
 fn run_context_error(error: anyhow::Error) -> anyhow::Error {
     if let Some(sqlite) = error
         .chain()
@@ -2983,13 +3304,20 @@ fn chat_continuation_prefix_tx(
         if matches!(
             task.status.as_str(),
             "queued" | "running" | "awaiting_resume"
-        ) || matches!(
-            projected.status,
-            LifecycleStatus::Queued | LifecycleStatus::Running | LifecycleStatus::AwaitingResume
-        ) || matches!(
-            turn.status,
-            LifecycleStatus::Queued | LifecycleStatus::Running | LifecycleStatus::AwaitingResume
-        ) {
+        ) || (!matches!(task.status.as_str(), "interrupted" | "failed" | "cancelled")
+            && matches!(
+                projected.status,
+                LifecycleStatus::Queued
+                    | LifecycleStatus::Running
+                    | LifecycleStatus::AwaitingResume
+            ))
+            || matches!(
+                turn.status,
+                LifecycleStatus::Queued
+                    | LifecycleStatus::Running
+                    | LifecycleStatus::AwaitingResume
+            )
+        {
             return Err(ChatTurnError::SessionBusy.into());
         }
         if turn.id == latest.id && (task.id != previous.id || task.messages != previous.messages) {

@@ -486,6 +486,7 @@ struct SubjectSnapshot {
 struct CurrentSubject {
     snapshot: SubjectSnapshot,
     credential: String,
+    equivalent_route_ref: Option<String>,
 }
 
 fn read_secret(db: &Connection, id: &str) -> AnyResult<Option<String>> {
@@ -523,57 +524,71 @@ fn current_subject(db: &Connection, subject: &NetworkSubject) -> AnyResult<Curre
         .optional()?;
     let settings: Settings =
         parse_json(&value.ok_or_else(|| failure(NetworkErrorKind::Required))?)?;
-    let (base, identity, credential_ref, credential, purpose, protocol) = match subject.kind {
-        NetworkSubjectKind::Route => {
-            let route = settings
-                .routes
-                .iter()
-                .find(|r| r.id == subject.id)
-                .ok_or_else(|| failure(NetworkErrorKind::NotFound))?;
-            let env = route.key_env.as_ref().and_then(|name| {
-                std::env::var(name)
-                    .ok()
+    let (base, identity, credential_ref, credential, purpose, protocol, equivalent_route_ref) =
+        match subject.kind {
+            NetworkSubjectKind::Route => {
+                let route = settings
+                    .routes
+                    .iter()
+                    .find(|r| r.id == subject.id)
+                    .ok_or_else(|| failure(NetworkErrorKind::NotFound))?;
+                let env = route.key_env.as_ref().and_then(|name| {
+                    std::env::var(name)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|value| (format!("env/{name}"), value))
+                });
+                let selected = if let Some(env) = env {
+                    Some(env)
+                } else if let Some(key) = read_secret(db, &format!("route::{}", route.id))?
                     .filter(|v| !v.trim().is_empty())
-                    .map(|value| (format!("env/{name}"), value))
-            });
-            let selected = if let Some(env) = env {
-                Some(env)
-            } else if let Some(key) =
-                read_secret(db, &format!("route::{}", route.id))?.filter(|v| !v.trim().is_empty())
-            {
-                Some((format!("stored/route/{}", route.id), key))
-            } else {
-                read_secret(db, &route.id)?
+                {
+                    Some((format!("stored/route/{}", route.id), key))
+                } else {
+                    read_secret(db, &route.id)?
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|key| (format!("stored/legacy/{}", route.id), key))
+                };
+                let (reference, key) =
+                    selected.ok_or_else(|| failure(NetworkErrorKind::Required))?;
+                // Zero-init stores the environment key for future CLI processes. A fallback
+                // to/from that same route slot can be equivalent only if the sealed value matches.
+                let stored_ref = format!("stored/route/{}", route.id);
+                let equivalent_route_ref = if reference == stored_ref {
+                    route.key_env.as_ref().map(|name| format!("env/{name}"))
+                } else if reference.starts_with("env/") {
+                    Some(stored_ref)
+                } else {
+                    None
+                };
+                (
+                    route.base_url.clone(),
+                    route.model.clone(),
+                    reference,
+                    key,
+                    NetworkPurpose::Completion,
+                    route.protocol,
+                    equivalent_route_ref,
+                )
+            }
+            NetworkSubjectKind::Account => {
+                let account = settings
+                    .newapi
+                    .ok_or_else(|| failure(NetworkErrorKind::NotFound))?;
+                let key = read_secret(db, "newapi-account")?
                     .filter(|v| !v.trim().is_empty())
-                    .map(|key| (format!("stored/legacy/{}", route.id), key))
-            };
-            let (reference, key) = selected.ok_or_else(|| failure(NetworkErrorKind::Required))?;
-            (
-                route.base_url.clone(),
-                route.model.clone(),
-                reference,
-                key,
-                NetworkPurpose::Completion,
-                route.protocol,
-            )
-        }
-        NetworkSubjectKind::Account => {
-            let account = settings
-                .newapi
-                .ok_or_else(|| failure(NetworkErrorKind::NotFound))?;
-            let key = read_secret(db, "newapi-account")?
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| failure(NetworkErrorKind::Required))?;
-            (
-                account.base_url,
-                account.user_id,
-                "stored/account/newapi".into(),
-                key,
-                NetworkPurpose::Balance,
-                None,
-            )
-        }
-    };
+                    .ok_or_else(|| failure(NetworkErrorKind::Required))?;
+                (
+                    account.base_url,
+                    account.user_id,
+                    "stored/account/newapi".into(),
+                    key,
+                    NetworkPurpose::Balance,
+                    None,
+                    None,
+                )
+            }
+        };
     let target = validate_target_with_protocol(&base, purpose, protocol)
         .map_err(|_| failure(NetworkErrorKind::Invalid))?;
     let (model, user) = if subject.kind == NetworkSubjectKind::Route {
@@ -603,6 +618,7 @@ fn current_subject(db: &Connection, subject: &NetworkSubject) -> AnyResult<Curre
             binding_digest: String::new(),
         },
         credential,
+        equivalent_route_ref,
     })
 }
 
@@ -631,17 +647,21 @@ fn stored_subject(
     .transpose()
 }
 
-fn same_config(a: &SubjectSnapshot, b: &SubjectSnapshot) -> bool {
+fn same_destination(a: &SubjectSnapshot, b: &SubjectSnapshot) -> bool {
     a.subject == b.subject
         && a.origin == b.origin
         && a.base_url == b.base_url
         && a.identity == b.identity
-        && a.credential_ref == b.credential_ref
         && a.protocol == b.protocol
+}
+fn same_config(a: &SubjectSnapshot, b: &SubjectSnapshot) -> bool {
+    same_destination(a, b) && a.credential_ref == b.credential_ref
 }
 
 fn matches_current(snapshot: &SubjectSnapshot, sealed: &[u8], current: &CurrentSubject) -> bool {
-    same_config(snapshot, &current.snapshot)
+    same_destination(snapshot, &current.snapshot)
+        && (snapshot.credential_ref == current.snapshot.credential_ref
+            || current.equivalent_route_ref.as_deref() == Some(snapshot.credential_ref.as_str()))
         && secrets::matches_credential_snapshot(sealed, current.credential.as_bytes())
 }
 
@@ -782,6 +802,30 @@ fn authorization(db: &Connection, id: &str) -> AnyResult<NetworkAuthorization> {
     })
 }
 
+fn issue_authorization(
+    db: &Connection,
+    snapshot: &SubjectSnapshot,
+    purposes: &[NetworkPurpose],
+) -> AnyResult<NetworkAuthorization> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let key = snapshot.subject.key()?;
+    let at = now();
+    db.execute(
+        "INSERT INTO network_authorizations VALUES (?1,?2,?3,?4,?5,?6,'active',?7)",
+        params![
+            id,
+            key,
+            snapshot.config_revision,
+            snapshot.credential_revision,
+            snapshot.binding_digest,
+            serde_json::to_string(purposes)?,
+            at
+        ],
+    )?;
+    db.execute("INSERT INTO network_events(subject,kind,object_id,created_at) VALUES (?1,'confirmed',?2,?3)",params![key,id,at])?;
+    authorization(db, &id)
+}
+
 fn active_authorization(
     db: &Connection,
     subject: &NetworkSubject,
@@ -794,6 +838,130 @@ fn active_authorization(
         )
         .optional()?;
     id.map(|id| authorization(db, &id)).transpose()
+}
+
+/// Check the user's existing completion authorization without refreshing or confirming it.
+fn review_grant(
+    db: &Connection,
+    subject: &NetworkSubject,
+    required_id: Option<&str>,
+) -> AnyResult<NetworkAuthorization> {
+    let grant = if let Some(id) = required_id {
+        authorization(db, id)?
+    } else {
+        let id:Option<String> = db.query_row("SELECT id FROM network_authorizations WHERE subject=?1 ORDER BY rowid DESC LIMIT 1",
+            [subject.key()?],|r|r.get(0)).optional()?;
+        authorization(db, &id.ok_or_else(|| failure(NetworkErrorKind::Required))?)?
+    };
+    if grant.subject != *subject {
+        return Err(failure(NetworkErrorKind::Stale));
+    }
+    match grant.state {
+        AuthorizationState::Revoked => return Err(failure(NetworkErrorKind::Revoked)),
+        AuthorizationState::Stale => return Err(failure(NetworkErrorKind::Stale)),
+        AuthorizationState::Active => (),
+    }
+    let current = current_subject(db, subject)?;
+    let (snapshot, credential) =
+        stored_subject(db, subject)?.ok_or_else(|| failure(NetworkErrorKind::Required))?;
+    if !matches_current(&snapshot, &credential, &current)
+        || grant.binding_digest != snapshot.binding_digest
+    {
+        return Err(failure(NetworkErrorKind::Stale));
+    }
+    if !grant.purposes.contains(&NetworkPurpose::Completion) {
+        return Err(failure(NetworkErrorKind::Required));
+    }
+    Ok(grant)
+}
+
+impl Store {
+    /// The CLI may bootstrap only a never-granted project route. A user decision
+    /// on an existing grant is preserved even when merely reopening the terminal.
+    pub fn prepare_workbench_route(&self, subject: &NetworkSubject) -> Result<(), NetworkError> {
+        (|| -> AnyResult<()> {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM network_authorizations WHERE subject=?1)",
+                [subject.key()?],
+                |r| r.get(0),
+            )?;
+            if !known {
+                ensure_authorized_tx(&tx, subject, &[NetworkPurpose::Completion], None)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })()
+        .map_err(safe_error)
+    }
+
+    /// Carry forward existing consent on this project only for an explicit
+    /// model-only change. Both the old consent and the new binding are checked
+    /// under the same SQLite write lock as the settings update.
+    pub(crate) fn change_workbench_model(
+        &self,
+        subject: &NetworkSubject,
+        model: &str,
+    ) -> AnyResult<crate::domain::Route> {
+        let mut db = self.db.lock().unwrap();
+        secrets::credential_transaction(&mut db, |tx| {
+            let raw: String =
+                tx.query_row("SELECT value FROM config WHERE id='settings'", [], |r| {
+                    r.get(0)
+                })?;
+            let mut settings: Settings = parse_json(&raw)?;
+            let route = settings
+                .routes
+                .iter_mut()
+                .find(|r| r.id == subject.id)
+                .ok_or_else(|| failure(NetworkErrorKind::NotFound))?;
+            if route.model == model {
+                return Ok(route.clone());
+            }
+            let existing: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM network_authorizations WHERE subject=?1)",
+                [subject.key()?],
+                |r| r.get(0),
+            )?;
+            let consent = if existing {
+                Some(review_grant(tx, subject, None)?)
+            } else {
+                None
+            };
+            let prior = if consent.is_some() {
+                stored_subject(tx, subject)?
+            } else {
+                None
+            };
+            route.model = model.to_owned();
+            let result = route.clone();
+            settings.validate()?;
+            crate::host_configuration::save_configuration_tx(
+                tx,
+                Some(&settings),
+                &Default::default(),
+                true,
+            )?;
+            if let (Some(consent), Some((mut allowed_snapshot, sealed))) = (consent, prior) {
+                allowed_snapshot.identity = model.to_owned();
+                let current = current_subject(tx, subject)?;
+                if !matches_current(&allowed_snapshot, &sealed, &current) {
+                    return Err(failure(NetworkErrorKind::Stale));
+                }
+                let snapshot = refresh_subject(tx, current)?;
+                issue_authorization(tx, &snapshot, &consent.purposes)?;
+            }
+            Ok(result)
+        })
+    }
+
+    pub fn review_network_grant(
+        &self,
+        subject: &NetworkSubject,
+    ) -> Result<NetworkAuthorization, NetworkError> {
+        review_grant(&self.db.lock().unwrap(), subject, None).map_err(safe_error)
+    }
 }
 
 impl Store {
@@ -821,6 +989,7 @@ impl Store {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current = current_subject(&tx, &subject)?;
+            let credential_ref = current.snapshot.credential_ref.clone();
             let snapshot = refresh_subject(&tx, current)?;
             let authorization = active_authorization(&tx, &subject)?;
             tx.commit()?;
@@ -830,7 +999,7 @@ impl Store {
                 credential_revision: snapshot.credential_revision,
                 origin: snapshot.origin,
                 base_url: snapshot.base_url,
-                credential_ref: snapshot.credential_ref,
+                credential_ref,
                 binding_digest: snapshot.binding_digest,
                 purposes: allowed(&subject),
                 authorization,
@@ -896,24 +1065,7 @@ impl Store {
                     "UPDATE network_authorizations SET state='stale' WHERE subject=?1 AND state='active'",
                     [&subject_key],
                 )?;
-                let id = uuid::Uuid::new_v4().to_string();
-                let at = now();
-                tx.execute(
-                    "INSERT INTO network_authorizations VALUES (?1,?2,?3,?4,?5,?6,'active',?7)",
-                    params![
-                        id,
-                        subject_key,
-                        snapshot.config_revision,
-                        snapshot.credential_revision,
-                        snapshot.binding_digest,
-                        serde_json::to_string(&request.purposes)?,
-                        at
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT INTO network_events(subject,kind,object_id,created_at) VALUES (?1,'confirmed',?2,?3)",
-                    params![subject_key, id, at],
-                )?;
+                let id=issue_authorization(&tx,&snapshot,&request.purposes)?.authorization_id;
                 (id, false)
             };
             tx.execute(
@@ -970,7 +1122,22 @@ fn ensure_authorized_tx(
     if purposes.is_empty() || purposes.iter().any(|p| !allowed_purposes.contains(p)) {
         return Err(failure(NetworkErrorKind::Invalid));
     }
+    let mut strict_grant = None;
     if let Some(task) = task {
+        let strict: Option<String> = db
+            .query_row(
+                "SELECT value FROM config WHERE id=?1",
+                [format!("review-network-grant:{}", task.id)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = strict {
+            let grant = review_grant(db, subject, Some(&id))?;
+            if !purposes.iter().all(|p| grant.purposes.contains(p)) {
+                return Err(failure(NetworkErrorKind::Required));
+            }
+            strict_grant = Some(grant);
+        }
         let binding = crate::project_config::validate_task_tx(db, task, true, true)?;
         if subject.project_id.as_ref() != Some(&binding.project_id) {
             return Err(crate::project_config::ProjectError::PermissionRevoked.into());
@@ -984,8 +1151,10 @@ fn ensure_authorized_tx(
             .optional()?;
         if let Some(bound_id) = bound_id {
             let grant = authorization(db, &bound_id)?;
-            if grant.state == AuthorizationState::Revoked {
-                return Err(failure(NetworkErrorKind::Revoked));
+            match grant.state {
+                AuthorizationState::Revoked => return Err(failure(NetworkErrorKind::Revoked)),
+                AuthorizationState::Stale => return Err(failure(NetworkErrorKind::Stale)),
+                AuthorizationState::Active => (),
             }
         }
     }
@@ -997,8 +1166,10 @@ fn ensure_authorized_tx(
             |r| r.get(0),
         )
         .optional()?;
-    if latest_state.as_deref() == Some("revoked") {
-        return Err(failure(NetworkErrorKind::Revoked));
+    match latest_state.as_deref() {
+        Some("revoked") => return Err(failure(NetworkErrorKind::Revoked)),
+        Some("stale") => return Err(failure(NetworkErrorKind::Stale)),
+        _ => {}
     }
 
     let current = current_subject(db, subject)?;
@@ -1025,6 +1196,23 @@ fn ensure_authorized_tx(
         }
     }
 
+    if let Some(grant) = strict_grant {
+        // Never enter the automatic grant/merge path for a review, including provider retries.
+        let (snapshot, sealed) =
+            stored_subject(db, subject)?.ok_or_else(|| failure(NetworkErrorKind::Required))?;
+        if !matches_current(&snapshot, &sealed, &current)
+            || grant.binding_digest != snapshot.binding_digest
+        {
+            return Err(failure(NetworkErrorKind::Stale));
+        }
+        return Ok((
+            grant,
+            CurrentSubject {
+                snapshot,
+                ..current
+            },
+        ));
+    }
     let snapshot = refresh_subject(db, current.clone())?;
     let grant = match active_authorization(db, subject)? {
         Some(active)
@@ -1033,39 +1221,9 @@ fn ensure_authorized_tx(
         {
             active
         }
-        existing => {
-            let mut merged = existing.map(|a| a.purposes).unwrap_or(allowed_purposes);
-            for p in purposes {
-                if !merged.contains(p) {
-                    merged.push(*p);
-                }
-            }
-            merged.sort();
-            merged.dedup();
-            db.execute(
-                "UPDATE network_authorizations SET state='stale' WHERE subject=?1 AND state='active'",
-                [&subject_key],
-            )?;
-            let id = uuid::Uuid::new_v4().to_string();
-            let at = now();
-            db.execute(
-                "INSERT INTO network_authorizations VALUES (?1,?2,?3,?4,?5,?6,'active',?7)",
-                params![
-                    id,
-                    subject_key,
-                    snapshot.config_revision,
-                    snapshot.credential_revision,
-                    snapshot.binding_digest,
-                    serde_json::to_string(&merged)?,
-                    at
-                ],
-            )?;
-            db.execute(
-                "INSERT INTO network_events(subject,kind,object_id,created_at) VALUES (?1,'confirmed',?2,?3)",
-                params![subject_key, id, at],
-            )?;
-            authorization(db, &id)?
-        }
+        Some(_) => return Err(failure(NetworkErrorKind::Required)),
+        None if latest_state.is_some() => return Err(failure(NetworkErrorKind::Stale)),
+        None => issue_authorization(db, &snapshot, &allowed_purposes)?,
     };
 
     if let Some(task) = task {
@@ -1079,18 +1237,43 @@ fn ensure_authorized_tx(
         grant,
         CurrentSubject {
             snapshot,
-            credential: current.credential,
+            ..current
         },
     ))
 }
 
-pub(crate) fn bind_task_tx(db: &Connection, task: &crate::domain::Task) -> AnyResult<()> {
+pub(crate) fn bind_review_task_tx(db: &Connection, task: &crate::domain::Task) -> AnyResult<()> {
     let subject = NetworkSubject {
         kind: NetworkSubjectKind::Route,
         id: task.route.id.clone(),
         project_id: Some(crate::project_config::validate_task_tx(db, task, true, true)?.project_id),
     };
-    let (grant, current) = ensure_authorized_tx(db, &subject, &[NetworkPurpose::Completion], None)?;
+    let grant = review_grant(db, &subject, None)?;
+    db.execute(
+        "INSERT INTO config(id,value) VALUES (?1,?2)",
+        params![
+            format!("review-network-grant:{}", task.id),
+            grant.authorization_id
+        ],
+    )?;
+    bind_network_task(db, task, true)
+}
+
+pub(crate) fn bind_task_tx(db: &Connection, task: &crate::domain::Task) -> AnyResult<()> {
+    bind_network_task(db, task, false)
+}
+fn bind_network_task(db: &Connection, task: &crate::domain::Task, strict: bool) -> AnyResult<()> {
+    let subject = NetworkSubject {
+        kind: NetworkSubjectKind::Route,
+        id: task.route.id.clone(),
+        project_id: Some(crate::project_config::validate_task_tx(db, task, true, true)?.project_id),
+    };
+    let (grant, current) = ensure_authorized_tx(
+        db,
+        &subject,
+        &[NetworkPurpose::Completion],
+        strict.then_some(task),
+    )?;
     let target = validate_target_with_protocol(
         &task.route.base_url,
         NetworkPurpose::Completion,

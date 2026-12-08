@@ -135,6 +135,10 @@ flowchart TD
 | [src/cli/mod.rs](src/cli/mod.rs) | CLI 参数、命令分派与共享类型 | 工作台入口 |
 | [init_route.rs](src/cli/init_route.rs) | 厂商预设、初始化和路由选择 | CLI |
 | [repl.rs](src/cli/repl.rs) | `chat`、`ask`、会话续接、流式渲染与审批 | CLI |
+| [slash_commands.rs](src/cli/slash_commands.rs)、[line_editor.rs](src/cli/line_editor.rs) | 终端命令目录、实时补全、历史会话选择 | CLI |
+| [review.rs](src/cli/review.rs)、[context_stats.rs](src/cli/context_stats.rs) | 只读审查与当前回合上下文估算 | CLI |
+| [doctor.rs](src/cli/doctor.rs)、[inspection.rs](src/mcp/inspection.rs) | SQLite 只读诊断、工作区 MCP 登记与主动探测 | CLI / MCP |
+| [transcript.rs](src/cli/transcript.rs)、[clipboard.rs](src/cli/clipboard.rs) | 会话 Markdown 导出、助手回复复制 | CLI |
 | [src/cli/computer.rs](src/cli/computer.rs) | `coda computer watch` 离线观察已登记 Windows 进程的前台变化 | Sprint 06 |
 | [src/computer.rs](src/computer.rs)、[Windows 后端](src/computer/windows.rs) | 共享目标进程的观察与等待；实验性[记事本另存为适配](src/computer/windows/save.rs)按控件引用执行，需独立开关和文件写入审批 | Sprint 06 |
 | [mentions.rs](src/cli/mentions.rs) | 展开 `@file`、行号和目录引用 | CLI |
