@@ -4,8 +4,8 @@ Tauri 主进程依赖同一提交的 `coda` 与 `coda-protocol`。为 `coda` 指
 
 ```toml
 # 将 REV 替换为接入环境可获取的同一个完整提交 SHA。
-coda = { git = "https://github.com/Waitforw1nd/NoHumanCode", rev = "REV", default-features = false }
-coda-protocol = { git = "https://github.com/Waitforw1nd/NoHumanCode", rev = "REV" }
+coda = { git = "https://github.com/Waitforw1nd/codacli", rev = "REV", default-features = false }
+coda-protocol = { git = "https://github.com/Waitforw1nd/codacli", rev = "REV" }
 ```
 
 ```rust,ignore
