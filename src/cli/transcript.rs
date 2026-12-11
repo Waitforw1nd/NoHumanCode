@@ -120,7 +120,10 @@ pub(super) fn export(
         for message in messages {
             let text = message.text_content();
             match &message.role {
-                NeutralRole::User => writeln!(md, "### 用户\n\n{text}\n")?,
+                NeutralRole::User => match coda::goal::continuation_label(&text) {
+                    Some(label) => writeln!(md, "### {label}\n")?,
+                    None => writeln!(md, "### 用户\n\n{}\n", coda::goal::user_text(&text))?,
+                },
                 NeutralRole::Assistant => {
                     if !text.is_empty() {
                         writeln!(md, "### 助手\n\n{text}\n")?;

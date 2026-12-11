@@ -464,6 +464,31 @@ impl ToolCallApplication {
                 ApprovalStatus::Pending => anyhow::bail!("审批仍在等待"),
             };
         }
+        if name == crate::goal::UPDATE_GOAL {
+            ensure!(
+                self.store.task(&task.id)?.status != "cancelled" && !cancel.is_cancelled(),
+                "任务已停止"
+            );
+            self.store.event(
+                &task.id,
+                "tool_start",
+                json!({"name": name, "arguments": args}),
+            )?;
+            let mut args = args.clone();
+            if let Some(summary) = args["summary"].as_str() {
+                args["summary"] = json!(keys.scrub(summary));
+            }
+            let result = crate::goal::update(&self.store, task, &args)
+                .unwrap_or_else(|error| json!({"error": keys.scrub(&error.to_string())}));
+            return self.record_tool_result(
+                task,
+                tool_call_id,
+                name,
+                &result.to_string(),
+                keys,
+                Origin::HostTool,
+            );
+        }
         let canonical = crate::tool_results::canonical_tool_name(name);
         if matches!(canonical, "gitStatus" | "todoPlan") {
             let files_open = self

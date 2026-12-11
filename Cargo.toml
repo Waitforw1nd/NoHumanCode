@@ -82,6 +82,10 @@ name = "cli_workbench"
 required-features = ["standalone"]
 
 [[test]]
+name = "session_goal"
+required-features = ["standalone"]
+
+[[test]]
 name = "credential_lifecycle"
 required-features = ["standalone"]
 

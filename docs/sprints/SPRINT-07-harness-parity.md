@@ -1,6 +1,6 @@
 # Sprint 07 · Harness 功能对齐
 
-> **状态：规划中。** 设计已于 2026-12-11 确认（D1–D7 按第 5 节结论），尚未开工。CLI 现状取自 `dev` `66792edf`，桌面现状取自 Coda 仓库 `dev` `20f7b4e3`。
+> **状态：进行中。** 设计已于 2026-12-11 确认（D1–D7 按第 5 节结论）。S7-T1、S7-T2 已在立项分支 `plan/harnessParity` 实现，Linux 门禁与基线一致，Windows 门禁待跑。CLI 现状取自 `dev` `66792edf`，桌面现状取自 Coda 仓库 `dev` `20f7b4e3`。
 
 Coda Harness 有两种形态，共用本仓库的 Agent 内核：
 
@@ -103,21 +103,23 @@ Coda Harness 有两种形态，共用本仓库的 Agent 内核：
   - `/goal continue`：再续一段。
   - `/goal stop`：暂停；续跑中按 Ctrl+C 效果相同。
   - `/goal cancel`：终止。
-- **模型工具**：`updateGoal {goalId, action: "complete" | "blocked", summary}`，与桌面相同，只在有活动目标的续跑轮里声明。模型不能建立、修改目标，也不能改预算。
+- **模型工具**：`updateGoal {goalId, action: "complete" | "blocked", summary}`，与桌面相同，只在目标回合里声明：建立目标的那一轮（Round 0，即用户这条消息）与之后的续跑轮。目标在本轮终结后，本轮后续请求不再声明。模型不能建立、修改目标，也不能改预算。
 - **规则**（与桌面一致）：
   - 目标只能由用户建立，每段续跑只由用户显式触发。
   - 每段续跑默认最多 8 轮（可设 1–30），模型请求总数最多 128，每轮请求上限取 64 与剩余预算中较小的值。
-  - 连续 3 轮没有任何非只读工具成功执行，就暂停。只读工具白名单为 `read`、`ls`、`glob`、`grep`、`gitStatus`、`todoPlan`、`bashOutput`；`bash` 一律算非只读。
+  - 连续 3 轮没有任何非只读工具成功执行，就暂停。只读工具白名单为 `read`、`ls`、`glob`、`grep`、`gitStatus`、`todoPlan`、`bashOutput`，CLI 另加只读探索工具 `explore_files`、`explore_parallel`；`bash` 一律算非只读。Round 0 不计入本段请求数，也不计入空转。
+  - 一轮用满本轮请求上限是正常的轮界，不算出错。
   - 每轮按当前权限档位重新审批。
 - **状态**：
-  - 目标状态有 `active`、`paused`、`complete`、`blocked`、`cancelled` 五种。
+  - 目标状态有 `active`、`paused`、`completed`、`blocked`、`cancelled` 五种，与桌面同名。暂停原因有轮数用尽、请求预算用尽、空转、本轮出错、用户拒绝授权、手动停止和已中断。
   - 进程意外退出时，残留的 `active` 在下次启动时显示为「已中断」，不自动续跑。
   - 分叉出的会话不继承进行中的目标。
 - **存储**：
   - SQLite 从 v20 迁移到 v21（以合入时 `SCHEMA_VERSION` 为准），新增会话级目标记录：编号、目标全文、状态、轮数与请求计数及上限、结论、时间。
   - 状态变化写入现有事件流。
+  - 实现：表 `session_goals`（迁移 `session-goals-v21`，`SCHEMA_VERSION = 21`），每个会话最多一个未结束目标（部分唯一索引）；写入按修订号比对，不会互相覆盖。新目标在第一轮真正请求模型时才落库。事件 kind 为 `unknown:goal`，`event` 取 `created`、`paused`、`resumed`、`completed`、`blocked`、`cancelled`。每轮请求上限经 `TaskRepository::round_limit` 只对本轮生效，不写进任务规格，之后的普通回合不受影响。
 - **提示与显示**：
-  - 每轮注入一段系统提醒，写明目标全文、当前轮次、剩余预算和完成判据。这段提醒不记为用户消息。
+  - 每轮注入一段系统提醒，写明目标全文、当前轮次、剩余预算和完成判据。这段提醒不记为用户消息：Round 0 的提醒接在用户原话之后，显示和导出时去掉；续跑轮的整条消息就是提醒，导出时标为「自动续跑 · 第 k/N 轮」。
   - REPL 状态行显示进度，如「目标推进中 · 第 2/8 轮」；结束时打印结论。
 - **领地**：Tech-Runtime（续跑循环、存储迁移、工具）；Tech-CLI（指令、状态行）。
 - **验收**：
@@ -125,6 +127,8 @@ Coda Harness 有两种形态，共用本仓库的 Agent 内核：
   - 暂停条件：轮数或请求预算用尽；空转熔断。
   - 恢复：Ctrl+C 暂停后继续；进程被结束后重启显示「已中断」。
   - 分叉不继承目标。
+- **CLI 的停止**：续跑期间 REPL 不读输入，停止靠 Ctrl+C；`/goal stop` 用于两段之间，把上次进程遗留的「已中断」目标明确改为手动暂停。
+- **验收记录**：[`tests/session_goal.rs`](../../tests/session_goal.rs) 经真实 `coda chat` 进程与模拟模型覆盖上述全部验收项，另验证普通回合不声明 `updateGoal`、导出不含提醒原文；Linux 已通过，Windows 待跑。
 
 ### S7-T3 · 后台服务
 

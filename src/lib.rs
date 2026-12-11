@@ -47,6 +47,8 @@ pub mod git_diff;
 #[cfg(feature = "standalone")]
 pub(crate) mod git_worktree;
 #[cfg(feature = "standalone")]
+pub mod goal;
+#[cfg(feature = "standalone")]
 pub mod host_configuration;
 #[cfg(feature = "standalone")]
 mod host_services;

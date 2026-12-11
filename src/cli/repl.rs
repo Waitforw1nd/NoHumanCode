@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod goal;
+
 const WORKBENCH_MAX_ROUNDS: usize = 48;
 
 async fn resolve_workbench_project(
@@ -769,6 +771,8 @@ async fn prompt_inline_approval(auto_approve: &mut AutoApproval) -> bool {
 struct TurnPrompt<'a> {
     question: &'a str,
     piped: Option<&'a str>,
+    /// Host text sent after the user's words, never expanded for `@` mentions.
+    reminder: Option<&'a str>,
 }
 
 impl<'a> From<&'a str> for TurnPrompt<'a> {
@@ -776,6 +780,7 @@ impl<'a> From<&'a str> for TurnPrompt<'a> {
         Self {
             question,
             piped: None,
+            reminder: None,
         }
     }
 }
@@ -791,10 +796,15 @@ impl TurnPrompt<'_> {
 
     fn expanded(&self, root: &Path, json_output: bool) -> String {
         let question = expand_context_mentions(root, self.question, json_output);
-        match self.piped {
+        let text = match self.piped {
             Some(data) if self.question.is_empty() => data.to_owned(),
             Some(data) => format!("<stdin>\n{data}\n</stdin>\n\n{question}"),
             None => question,
+        };
+        match self.reminder {
+            Some(reminder) if text.is_empty() => reminder.to_owned(),
+            Some(reminder) => format!("{text}\n\n{reminder}"),
+            None => text,
         }
     }
 }
@@ -1431,6 +1441,21 @@ pub(super) async fn run_chat(
                         auto_approve.reset_session();
                         session_state = None;
                         println!("\x1b[32m✓ 已重置上下文；下一条消息将开启全新会话。\x1b[0m");
+                    }
+                    "goal" => {
+                        if let Err(error) = goal::slash(
+                            &engine,
+                            &project,
+                            &route,
+                            &mut session_state,
+                            &mut auto_approve,
+                            json_output,
+                            arg_str,
+                        )
+                        .await
+                        {
+                            error.print(json_output);
+                        }
                     }
                     "jobs" => {
                         let Some(active) = &session_state else {
@@ -2214,6 +2239,7 @@ pub(super) async fn run_ask(
     let prompt = TurnPrompt {
         question: question.trim(),
         piped: piped.as_deref(),
+        reminder: None,
     };
 
     let engine = open_local_engine(instance_lock, &data_dir)?;

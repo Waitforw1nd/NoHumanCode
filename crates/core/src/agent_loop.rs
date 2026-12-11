@@ -18,6 +18,8 @@ use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 pub const CONTEXT_COMPACT_BYTES: usize = 600_000;
+/// The error a standalone turn ends with when it used every model request it was allowed.
+pub const ROUND_LIMIT_ERROR: &str = "达到工具轮数上限；请检查结果后继续此成员";
 const CONTEXT_COMPACT_MESSAGES: usize = 60;
 const CONTEXT_KEEP_RECENT_MESSAGES: usize = 16;
 const CONTEXT_RECENT_MAX_BYTES: usize = 360_000;
@@ -409,7 +411,8 @@ where
     *task = repo.consume_resume_inputs(task)?;
 
     let mut announced_logins = HashSet::new();
-    for round in 0..task.spec.max_rounds {
+    let max_rounds = repo.round_limit(task).unwrap_or(task.spec.max_rounds);
+    for round in 0..max_rounds {
         if cancel.is_cancelled() {
             if controller.is_embedded() {
                 controller.on_aborted(task, "", "").await?;
@@ -636,7 +639,7 @@ where
             StrategyInput::BeforeCompletion { tools: &classes },
             &context_messages,
             round,
-            task.spec.max_rounds,
+            max_rounds,
         )?;
         ensure!(!cancel.is_cancelled(), "任务已停止");
         let StrategyAction::UseTools(indices) = decision else {
@@ -699,7 +702,7 @@ where
             StrategyInput::AfterCompletion { outcome },
             &post_context,
             round,
-            task.spec.max_rounds,
+            max_rounds,
         )?;
         ensure!(!cancel.is_cancelled(), "任务已停止");
         if !has_tool_calls {
@@ -739,7 +742,7 @@ where
         controller.on_max_rounds_reached(task).await?;
         return Ok(());
     }
-    anyhow::bail!("达到工具轮数上限；请检查结果后继续此成员")
+    anyhow::bail!(ROUND_LIMIT_ERROR)
 }
 
 #[cfg(test)]

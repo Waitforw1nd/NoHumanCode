@@ -169,7 +169,7 @@ impl std::error::Error for ApprovalError {}
 pub fn classify(tool_name: &str) -> ToolEffect {
     match crate::tool_results::canonical_tool_name(tool_name) {
         "ls" | "glob" | "read" | "explore_files" | "explore_parallel" | "grep" | "gitStatus"
-        | "todoPlan" | "todo_read" => ToolEffect::None,
+        | "todoPlan" | "todo_read" | "updateGoal" => ToolEffect::None,
         name if crate::tool_results::is_computer_read(name) => ToolEffect::None,
         "write" | "edit" | "computer_save_as" => ToolEffect::WriteFs,
         "bash" => ToolEffect::ExecCommand,

@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Mutex};
 
-pub const SCHEMA_VERSION: u32 = 20;
+pub const SCHEMA_VERSION: u32 = 21;
 pub(crate) const MEDIA_TASKS_MIGRATION_ID: &str = "media-tasks-v20";
 
 fn is_readonly_file_tool(name: &str) -> bool {
@@ -33,6 +33,9 @@ fn is_authorized_mcp_tool(task: &Task, name: &str) -> bool {
 fn is_known_task_tool(task: &Task, name: &str) -> bool {
     if crate::tool_results::is_exploration(name) || crate::tool_results::is_computer(name) {
         return task.spec.tools;
+    }
+    if name == crate::goal::UPDATE_GOAL {
+        return task.spec.tools && crate::goal::prompt_goal_id(&task.spec.prompt).is_some();
     }
     offers_builtin_tool(task, name) || is_authorized_mcp_tool(task, name)
 }
@@ -353,6 +356,9 @@ impl Store {
             }
             if !repository::migration_applied(&tx, MEDIA_TASKS_MIGRATION_ID)? {
                 apply_schema_20(&tx)?;
+            }
+            if !repository::migration_applied(&tx, crate::goal::MIGRATION_ID)? {
+                crate::goal::migrate(&tx)?;
             }
             tx.commit()?;
         }
@@ -790,7 +796,8 @@ impl Store {
                         && result == Value::String(approval::tool_error(status))
                 })
             }
-            Origin::HostTool => false,
+            // The host runs `updateGoal` itself; it changes nothing an approval would cover.
+            Origin::HostTool => record.is_none() && name == crate::goal::UPDATE_GOAL,
         };
         if !valid {
             return Err(ToolResultError::Conflict.into());
@@ -5024,7 +5031,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("media-v20.sqlite")).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 20);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
 
         let hash_a = "a".repeat(64);
         let hash_b = "b".repeat(64);

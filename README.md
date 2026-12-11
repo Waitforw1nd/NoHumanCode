@@ -98,6 +98,7 @@ coda mcp list --probe
   - `/init` 结合工程实际生成 AGENTS.md，写入走文件差异审批；覆盖已有文件要显式输入 `/init --force`。终端的 `coda init` 配置模型路由。
   - `/checkpoint`、`/checkpoints` & `/restore <checkpoint_id>`：创建、列举并随时精确恢复持久化快照检查点
   - `/todos`：查看当前会话持久化的多步任务进度清单（跨 `coda ask -c` 与重启自动保持）
+  - `/goal <目标> [--rounds N]`：设定会话目标并自动续跑（默认 8 轮、每段最多 128 次模型请求，连续 3 轮无进展即暂停），模型完成或受阻时用 `updateGoal` 报告；`/goal` 查看，`/goal continue` 再续一段，续跑中 Ctrl+C 暂停，`/goal cancel` 终止
   - `/routes` & `/route <id>`：查看已配置模型路由列表并一键切换活跃路由
   - `/compact`：按原子工具调用组压缩长对话历史消息并展示节省体积
   - `/status` / `/model <name>` / `/auto` / `/new`：查看会话与 Token 用量统计、**保留当前对话上下文无缝切换模型**、切换自动审批或开启新会话

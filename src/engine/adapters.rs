@@ -105,6 +105,10 @@ impl TaskRepository for CliTaskRepository<'_> {
     fn consume_resume_inputs(&self, task: &Task) -> Result<Task> {
         self.0.consume_resume_inputs(task)
     }
+
+    fn round_limit(&self, task: &Task) -> Option<usize> {
+        crate::goal::round_limit(task)
+    }
 }
 
 pub(crate) struct CliCredentialSource<'a>(pub(crate) &'a Engine);
@@ -240,6 +244,7 @@ impl ToolExecutor for CliToolExecutor<'_> {
                 .validate_task(task, true, false)?;
         }
         let mut available = self.0.context_builtin_tools(task)?;
+        available.extend(crate::goal::prepare_round(&self.0.store, task)?);
         let mut mcp_targets = HashMap::new();
         if task.spec.tools
             && task.spec.allow_commands

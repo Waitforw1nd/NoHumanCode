@@ -40,7 +40,7 @@
 
 ## 3. 中长期迭代路线图队列 (Product Backlog)
 
-- **Sprint 07 · Harness 功能对齐（进行中：S7-T1 已在立项分支实现，Linux 门禁与基线一致，Windows 门禁待跑）**：独立 CLI 向 Coda 桌面 Harness 对齐，先统一工具契约（ADR-020），再补会话目标、后台服务、提问与权限三档、子代理及第二批能力。[范围和验收设计](sprints/SPRINT-07-harness-parity.md)
+- **Sprint 07 · Harness 功能对齐（进行中：S7-T1、S7-T2 已在立项分支实现，Linux 门禁与基线一致，Windows 门禁待跑）**：独立 CLI 向 Coda 桌面 Harness 对齐，先统一工具契约（ADR-020），再补会话目标、后台服务、提问与权限三档、子代理及第二批能力。[范围和验收设计](sprints/SPRINT-07-harness-parity.md)
 - Windows Computer 后续按控件定向操作、记事本保存核验、图片通道分片推进。[范围和验收设计](sprints/SPRINT-06-windows-computer.md)
 - **Stage 2 储备：原生桌面审阅工作台 (Desktop GUI)**
   - 待 Stage 1.5 CLI 核心与协议事件全部稳固后，基于 `coda-protocol` 与 `coda serve` 启动多文件 Diff 审阅界面。
