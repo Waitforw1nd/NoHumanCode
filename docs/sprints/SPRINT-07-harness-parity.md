@@ -1,6 +1,6 @@
 # Sprint 07 · Harness 功能对齐
 
-> **状态：规划中。** 设计待确认，尚未开工。CLI 现状取自 `dev` `66792edf`，桌面现状取自 Coda 仓库 `dev` `20f7b4e3`。
+> **状态：规划中。** 设计已于 2026-12-11 确认（D1–D7 按第 5 节结论），尚未开工。CLI 现状取自 `dev` `66792edf`，桌面现状取自 Coda 仓库 `dev` `20f7b4e3`。
 
 Coda Harness 有两种形态，共用本仓库的 Agent 内核：
 
@@ -199,7 +199,9 @@ Coda Harness 有两种形态，共用本仓库的 Agent 内核：
 - Harness 会话开放 `todoPlan`，新增 `gitStatus`。
 - 评估是否补齐文件检查点与撤销、手动压缩、`/review`、`/plan`、`/export`。
 
-## 5. 待确认决策
+## 5. 决策
+
+2026-12-11 确认，七项均按下表结论执行。
 
 | 编号 | 决策 | 影响 |
 | --- | --- | --- |
@@ -208,5 +210,5 @@ Coda Harness 有两种形态，共用本仓库的 Agent 内核：
 | D3 | `edit` 只保留 `edits[]` 写法 | CLI 的 `old_string` 单条与 `patch` 写法下线 |
 | D4 | `grep` 统一用 Rust `regex` 语法 | 桌面现为 JS 正则，将失去环视与反向引用 |
 | D5 | Windows 上优先 Git Bash，找不到时回退 PowerShell，工具描述写明实际 shell | CLI 现为 PowerShell；桌面找不到 bash 时直接报错 |
-| D6 | `bash` 剔除名字含 KEY、TOKEN、SECRET 的环境变量 | 桌面现状不剔除，改后依赖 `GITHUB_TOKEN` 等变量的命令需另行授权 |
-| D7 | `explore_*` 是否并入 `subAgent` | 在 S7-T5 评估 |
+| D6 | `bash` 剔除名字含 KEY、TOKEN、SECRET 的环境变量 | 桌面现状不剔除，改后这类变量（如 `GITHUB_TOKEN`）不再传给命令 |
+| D7 | `explore_*` 暂保留原名，是否并入 `subAgent` 在 S7-T5 评估 | 本迭代前四张工单不涉及 |
