@@ -179,7 +179,7 @@ flowchart TD
 
 | 模块文件 | 职责摘要 | 当前状态 |
 | :--- | :--- | :--- |
-| [src/workspace.rs](src/workspace.rs) | 内建编码工具箱实现：`read_file`、`edit_file`（精确替换/批量替换/Unified Patch 容错应用）、`write_file`、`glob_files`（`.gitignore` 感知）、`search_files`、`git_status`、`todo_read`/`todo_write`，含路径越界与符号链接防护 | 稳定核心 |
+| [src/workspace.rs](src/workspace.rs) | 内建编码工具箱实现（契约见 ADR-020）：`read`、`edit`（`edits[]` 精确替换与放宽匹配）、`write`、`ls`、`glob`（`.gitignore` 感知）、`grep`、`gitStatus`、`todoPlan`，旧名经 `canonical_call` 映射；含路径越界、凭据文件与符号链接防护 | 稳定核心 |
 | [src/workspace/exploration.rs](src/workspace/exploration.rs) | Engine 专用工具 `explore_files` 的参数、文件边界和带行号摘录 | Sprint 03 |
 | [src/workspace/parallel_exploration.rs](src/workspace/parallel_exploration.rs) | 批量目录校验、按字面检索、合并命中区间及带行号摘录 | Sprint 05 |
 | [src/git_diff.rs](src/git_diff.rs) | 纯 Rust Myers 行级 Unified Diff 生成算法、上下文行裁剪与 Git 工作区变更对比 | 稳定运行 |
@@ -187,7 +187,7 @@ flowchart TD
 | [src/tool_runtime.rs](src/tool_runtime.rs) | 工具 Schema 注册表构建、内建工具与动态外部 MCP 工具的统一路由分发器 | 稳定运行 |
 | [src/tool_call_application.rs](src/tool_call_application.rs) | 单次工具调用在 Engine 中的完整事务生命周期：参数解析 -> 权限与审批门禁 -> 原文件备份 -> 执行 -> 事件落盘 | 稳定运行 |
 | [src/tool_results.rs](src/tool_results.rs) | 工具返回载荷格式化、超大输出安全截断与回传大模型的标准消息结构封装 | 稳定运行 |
-| [src/command_execution.rs](src/command_execution.rs) | 受控 `run_command`（PowerShell）执行器：超时控制、标准输出/错误流异步捕获与容量上限裁剪 | 稳定运行 |
+| [src/command_execution.rs](src/command_execution.rs) | 受控 `bash` 执行器（Git Bash / bash / sh，Windows 无 Git Bash 时用 PowerShell）：合并输出、尾部截断与完整输出落盘、总时长与无输出超时、敏感环境变量过滤 | 稳定运行 |
 | [src/process_lifetime.rs](src/process_lifetime.rs) | Windows JobObject（`KILL_ON_JOB_CLOSE`）子进程树绑定与强杀回收，杜绝僵尸后台进程残留 | 稳定运行 |
 | [src/mcp.rs](src/mcp.rs) | stdio 与 HTTP 共用的 MCP 会话池，负责发现、缓存、工具分派与审批目标校验 | Sprint 03 |
 | [src/mcp/http.rs](src/mcp/http.rs) | Streamable HTTP 客户端，处理握手、JSON/SSE、工具目录分页、会话标识与关闭 | Sprint 03 |
@@ -226,8 +226,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | [tests/cli_workbench.rs](tests/cli_workbench.rs) | CLI 工作台端到端覆盖 `init`、`ask`、零初始化、上下文引用、续聊与并行探索进度，以及远程 MCP 的审批、断流、凭据保护与工作区隔离 | 常规测试套件 |
 | [tests/multi_provider_protocol.rs](tests/multi_provider_protocol.rs) | 三种协议的流式事件、脱敏、工具往返与重试；单支与并行探索的上下文隔离、并发上限、预算、撤权与取消回执 | 常规测试套件 |
-| [tests/git_diff.rs](tests/git_diff.rs) | **编码工具与 Diff 引擎**：`edit_file`（含多 Hunk Unified Patch 偏移容错）、`glob_files` / `search_files` 分页、`.gitignore` 取反/目录规则与 Myers Diff | 常规测试套件 |
-| [tests/subsystems_e2e.rs](tests/subsystems_e2e.rs) | **核心子系统联动**：`edit_file` 审批 -> Checkpoint 创建 -> 精确恢复闭环、会话中断/取消后无缝续聊、MCP 与上下文压缩验证 | 常规测试套件 |
+| [tests/git_diff.rs](tests/git_diff.rs) | **编码工具与 Diff 引擎**：`edit`（拒绝 `patch` 写法、放宽匹配）、`read` 分页、`glob` / `grep`、`.gitignore` 取反/目录规则、`gitStatus` / `todoPlan` 与 Myers Diff | 常规测试套件 |
+| [tests/subsystems_e2e.rs](tests/subsystems_e2e.rs) | **核心子系统联动**：旧名 `edit_file` 审批 -> Checkpoint 创建 -> 精确恢复闭环、会话中断/取消后无缝续聊、MCP 与上下文压缩验证 | 常规测试套件 |
 | [tests/tool_call_workflow.rs](tests/tool_call_workflow.rs) | **工具调用与审批工作流**：跨进程 CLI / Host 工具触发、挂起审批、批准/拒绝分支、文件写盘与错误回传 | 常规测试套件 |
 | [tests/first_user_workflow.rs](tests/first_user_workflow.rs) | **首日用户全链路体验**：空库首次启动、项目绑定、安全凭据录入、创建会话与完整任务闭环 | 常规测试套件 |
 | [tests/host_initialization_workflow.rs](tests/host_initialization_workflow.rs) | **宿主初始化与迁移兼容**：空库安全冷启动、`--legacy-data` 显式导入隔离、权限预算配置与重启状态保持 | 常规测试套件 |
@@ -267,7 +267,7 @@ cargo test --test cli_workbench
 
 - **零仪式感 CLI 交互式编码闭环**：`coda init / chat / ask` 进程内直连执行，支持零配置环境变量直连、`-c` / `--resume` 跨调用会话续接、`@file:line-range` 与 `@dir/` 内联上下文引用、自动加载项目 `AGENTS.md` / `CLAUDE.md`。
 - **三大主流大模型原生流式直连**：原生支持 OpenAI Chat Completions、Anthropic Messages（含 Extended Thinking）与 Google Gemini `streamGenerateContent` 的流式推理、工具调用与精确 Token 统计。
-- **工程级内建工具集与标准 MCP Stdio**：`.gitignore` 感知的高速 `glob_files` / `search_files`、支持批量替换与多 Hunk Unified Patch 的 `edit_file`、Windows JobObject 受控 `run_command`，以及 `.mcp.json` / `.coda/mcp.json` 本地 Stdio MCP 动态工具发现与调用。
+- **工程级内建工具集与标准 MCP Stdio**：与 Coda 桌面 Harness 同名同参的 `read` / `write` / `edit` / `ls` / `glob` / `grep` / `bash` / `gitStatus` / `todoPlan`（ADR-020）、Windows JobObject 受控 `bash` 进程树，以及 `.mcp.json` / `.coda/mcp.json` 本地 Stdio MCP 动态工具发现与调用。
 - **远程 MCP 工具**支持 Streamable HTTP 的 JSON/SSE 响应、分页发现和工具调用。Host 按工作区登记端点和可选 Bearer 凭据，CLI 审批显示本次调用绑定的地址。[配置示例](README.md#接入远程-mcp-工具)
 - **可审阅、可回滚、可恢复的工程韧性**：终端彩色行级 Myers Diff 预览与 `[y/n/a]` 单键审批；文件修改前自动保存前镜像快照，完整支持 `/diff`、`/undo`、`/checkpoint`、`/restore` 与 `/compact`；Git Worktree 隔离管理；SQLite WAL `v18`（`coda.sqlite3`）崩溃安全收敛与 Windows DPAPI 凭据加密。
 - **稳固的本地 HTTP / SSE Host 契约**：`coda serve` 提供带同源保护、`x-coda-token` 鉴权、幂等键与游标重连的本地 API，为脚本调用与未来桌面端预留干净的协议边界。

@@ -732,7 +732,10 @@ async fn decide_http(
 }
 
 fn print_approval(value: &Value) -> Result<(), Failure> {
-    if value["tool_name"] == "run_command" {
+    if value["tool_name"]
+        .as_str()
+        .is_some_and(coda::tool_results::is_bash)
+    {
         println!(
             "此命令可能访问任意网络，当前没有OS出站沙箱；确认状态：{}",
             value["command_network_ack"]

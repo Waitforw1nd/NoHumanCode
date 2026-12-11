@@ -34,7 +34,7 @@ async fn parallel_completions(
         // A child trying to call a tool fails independently of the successful branch.
         (
             json!({"tool_calls":[{"index":0,"id":"invalid-child","type":"function",
-            "function":{"name":"read_file","arguments":"{}"}}]}),
+            "function":{"name":"read","arguments":"{}"}}]}),
             "tool_calls",
         )
     } else {

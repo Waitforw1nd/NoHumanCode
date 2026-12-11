@@ -182,7 +182,7 @@ impl HostComposition {
                 "file-read-search",
                 "builtin.files",
                 crate::tool_runtime::FILES_PLUGIN_VERSION,
-                &["tool.read_file", "tool.list_files", "tool.search_files"],
+                &["tool.read", "tool.ls", "tool.glob", "tool.grep"],
                 &["workspace", "local-project", "approval-policy"],
             ),
             host(
@@ -195,14 +195,14 @@ impl HostComposition {
                 "file-write",
                 "builtin.files",
                 crate::tool_runtime::FILES_PLUGIN_VERSION,
-                &["tool.write_file"],
+                &["tool.write", "tool.edit"],
                 &["workspace", "local-project", "approval-policy"],
             ),
             managed(
                 "shell",
                 "builtin.shell",
                 crate::tool_runtime::SHELL_PLUGIN_VERSION,
-                &["tool.run_command"],
+                &["tool.bash"],
                 &["workspace", "local-project", "approval-policy"],
             ),
             host(

@@ -1,5 +1,5 @@
 //! Clean, high-signal subsystem integration tests for Coda CLI:
-//! 1. Approvals, `edit_file` / `write_file` workspace changes, Checkpoints & Restore
+//! 1. Approvals, `edit` / `write` workspace changes (plus a legacy `edit_file` approval), Checkpoints & Restore
 //! 2. Multi-turn chat continuation after `completed` / `interrupted` / `failed` / `cancelled` + Context Compaction
 //! 3. Budget accounting (non-bricking on missing/reasoning usage, unblocking on limit increase) & Network auto-auth + explicit revoke
 //! 4. Project management & fast 3-command Git Worktree creation (even on dirty repos & paths containing `pat_`)
@@ -87,7 +87,7 @@ async fn llm_handler(State(state): State<ScriptedLlm>, Json(body): Json<Value>) 
                             "index": 0,
                             "id": "call-cancel-1",
                             "type": "function",
-                            "function": { "name": "write_file", "arguments": args }
+                            "function": { "name": "write", "arguments": args }
                         }]
                     },
                     "finish_reason": "tool_calls"
@@ -167,9 +167,9 @@ async fn llm_handler(State(state): State<ScriptedLlm>, Json(body): Json<Value>) 
         ("todo_and_model_switch", 0) => {
             let model = body["model"].as_str().unwrap_or_default();
             let args = json!({
-                "todos": [
+                "items": [
                     { "id": "t1", "content": format!("plan-with-{model}"), "status": "completed" },
-                    { "id": "t2", "content": "verify-switch", "status": "in_progress" }
+                    { "id": "t2", "content": "verify-switch", "status": "inProgress" }
                 ]
             })
             .to_string();
@@ -180,7 +180,7 @@ async fn llm_handler(State(state): State<ScriptedLlm>, Json(body): Json<Value>) 
                             "index": 0,
                             "id": "call-todo-1",
                             "type": "function",
-                            "function": { "name": "todo_write", "arguments": args }
+                            "function": { "name": "todoPlan", "arguments": args }
                         }]
                     },
                     "finish_reason": "tool_calls"
@@ -202,7 +202,7 @@ async fn llm_handler(State(state): State<ScriptedLlm>, Json(body): Json<Value>) 
                             "index": 0,
                             "id": "call-write-1",
                             "type": "function",
-                            "function": { "name": "write_file", "arguments": args }
+                            "function": { "name": "write", "arguments": args }
                         }]
                     },
                     "finish_reason": "tool_calls"
@@ -228,9 +228,9 @@ async fn llm_handler(State(state): State<ScriptedLlm>, Json(body): Json<Value>) 
                     "delta": {
                         "tool_calls": [{
                             "index": 0,
-                            "id": "call-todo-read-2",
+                            "id": "call-ls-2",
                             "type": "function",
-                            "function": { "name": "todo_read", "arguments": "{}" }
+                            "function": { "name": "ls", "arguments": "{}" }
                         }]
                     },
                     "finish_reason": "tool_calls"
@@ -252,7 +252,7 @@ async fn llm_handler(State(state): State<ScriptedLlm>, Json(body): Json<Value>) 
                             "index": 0,
                             "id": "call-write-2",
                             "type": "function",
-                            "function": { "name": "write_file", "arguments": args }
+                            "function": { "name": "write", "arguments": args }
                         }]
                     },
                     "finish_reason": "tool_calls"
@@ -264,11 +264,12 @@ async fn llm_handler(State(state): State<ScriptedLlm>, Json(body): Json<Value>) 
         ("todo_and_model_switch", _) => {
             let model = body["model"].as_str().unwrap_or_default();
             let max_tokens = body["max_tokens"].as_u64().unwrap_or_default();
+            // The turn 1 plan reaches turn 2 through the session history (todoPlan result).
             let todo_reply = body["messages"]
                 .as_array()
                 .and_then(|msgs| {
                     msgs.iter()
-                        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-todo-read-2")
+                        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-todo-1")
                 })
                 .and_then(|m| m["content"].as_str())
                 .unwrap_or("missing-todo");
@@ -407,7 +408,8 @@ async fn edit_file_approval_checkpoint_and_restore_roundtrip() {
         .unwrap();
     let task_id = run.tasks[0].id.clone();
 
-    // Wait for pending edit_file approval and verify diff summary
+    // The model used the legacy `edit_file` name (a session recorded before ADR-020):
+    // the approval keeps that name and the change still applies through `edit`.
     let approval_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let list = engine.store.approvals_for_task(&task_id).unwrap();
@@ -519,7 +521,7 @@ async fn chat_session_continues_cleanly_after_interruption_or_cancellation() {
     .await
     .unwrap();
 
-    // Turn 2: continue after `"failed"`, pause on pending `write_file` approval, then `engine.cancel`
+    // Turn 2: continue after `"failed"`, pause on pending `write` approval, then `engine.cancel`
     // while `"running"` so Turn 2 genuinely ends in `"cancelled"` (with an open tool_call)!
     let ctx1 = engine.store.run_context(&run.id).unwrap();
     let turn2 = engine
@@ -1101,7 +1103,7 @@ async fn chat_turn_syncs_updated_route_model_recovers_todos_and_lists_checkpoint
                 );
                 assert!(
                     t.output.contains("plan-with-test-coder"),
-                    "todo_read did not recover turn 1 todos after cache clear: {}",
+                    "turn 2 history lost the turn 1 todoPlan result: {}",
                     t.output
                 );
                 break;

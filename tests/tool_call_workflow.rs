@@ -71,7 +71,16 @@ fn call(id: &str, name: &str, args: Value) -> Value {
     json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
 }
 fn write_call(id: &str, path: &str, content: &str) -> Value {
-    call(id, "write_file", json!({"path":path,"content":content}))
+    call(id, "write", json!({"path":path,"content":content}))
+}
+/// `bash` runs Git Bash when it is installed and PowerShell otherwise (ADR-020 D5).
+fn shell_command(bash: &str, powershell: &str) -> String {
+    if coda::workspace::shell_name() == "PowerShell" {
+        powershell
+    } else {
+        bash
+    }
+    .to_owned()
 }
 async fn cli(port: u16, cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Output {
     let mut child = Command::new(BIN)
@@ -595,24 +604,25 @@ fn verify_sealed_raw(root: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn public_tool_approval_turn_restart_and_event_continuation() {
-    let denied_command =
-        "Add-Content -LiteralPath 'denied-shell.txt' -Value 'denied' -ErrorAction Stop";
-    let approved_command = "if ((Get-Content -Raw 'src/a.txt') -ne \"approved needle`n\") { exit 7 }; Add-Content -LiteralPath 'approved-shell.txt' -Value 'once' -ErrorAction Stop";
+    let denied_command = shell_command(
+        "printf 'denied\\n' >> denied-shell.txt",
+        "Add-Content -LiteralPath 'denied-shell.txt' -Value 'denied' -ErrorAction Stop",
+    );
+    let approved_command = shell_command(
+        "test \"$(cat src/a.txt)\" = 'approved needle' || exit 7; printf 'once\\n' >> approved-shell.txt",
+        "if ((Get-Content -Raw 'src/a.txt') -ne \"approved needle`n\") { exit 7 }; Add-Content -LiteralPath 'approved-shell.txt' -Value 'once' -ErrorAction Stop",
+    );
     let mut h = host(vec![
-        call("t13-read", "read_file", json!({"path":"src/a.txt"})),
+        call("t13-read", "read", json!({"path":"src/a.txt"})),
         write_call("t13-deny-write", "src/denied.txt", SENSITIVE),
         call(
             "t13-deny-command",
-            "run_command",
+            "bash",
             json!({"command":denied_command}),
         ),
         json!({"content":"first turn complete"}),
         write_call("t13-write", "src/a.txt", "approved needle\n"),
-        call(
-            "t13-command",
-            "run_command",
-            json!({"command":approved_command}),
-        ),
+        call("t13-command", "bash", json!({"command":approved_command})),
         json!({"content":"second turn complete"}),
         json!({"content":"after restart complete"}),
     ])

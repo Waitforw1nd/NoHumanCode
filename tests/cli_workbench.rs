@@ -87,8 +87,9 @@ async fn completions(State(state): State<MockLlm>, Json(body): Json<Value>) -> i
         .iter()
         .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
         .collect();
-    assert!(tool_names.contains(&"edit_file"));
-    assert!(tool_names.contains(&"glob_files"));
+    assert!(tool_names.contains(&"edit"));
+    assert!(tool_names.contains(&"glob"));
+    assert!(!tool_names.contains(&"edit_file"));
     assert!(!tool_names.contains(&"run_wasm"));
 
     let sse = match step {
@@ -102,8 +103,8 @@ async fn completions(State(state): State<MockLlm>, Json(body): Json<Value>) -> i
                             "id": "call-read-1",
                             "type": "function",
                             "function": {
-                                "name": "read_file",
-                                "arguments": "{\"path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":10}"
+                                "name": "read",
+                                "arguments": "{\"path\":\"src/lib.rs\",\"offset\":1,\"limit\":10}"
                             }
                         }]
                     },
@@ -116,8 +117,10 @@ async fn completions(State(state): State<MockLlm>, Json(body): Json<Value>) -> i
         1 => {
             let args = json!({
                 "path": "src/lib.rs",
-                "old_string": "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}",
-                "new_string": "pub fn add(a: i32, b: i32) -> i32 {\n    let cancel_token = \"Bearer ok\";\n    let _ = cancel_token;\n    a + b\n}"
+                "edits": [{
+                    "oldText": "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}",
+                    "newText": "pub fn add(a: i32, b: i32) -> i32 {\n    let cancel_token = \"Bearer ok\";\n    let _ = cancel_token;\n    a + b\n}"
+                }]
             })
             .to_string();
             let chunk = json!({
@@ -128,7 +131,7 @@ async fn completions(State(state): State<MockLlm>, Json(body): Json<Value>) -> i
                             "id": "call-edit-2",
                             "type": "function",
                             "function": {
-                                "name": "edit_file",
+                                "name": "edit",
                                 "arguments": args
                             }
                         }]
@@ -143,7 +146,7 @@ async fn completions(State(state): State<MockLlm>, Json(body): Json<Value>) -> i
             let chunk = json!({
                 "choices": [{
                     "delta": {
-                        "content": "Fixed `add` in `src/lib.rs` using surgical `edit_file` (preserving `cancel_token` and `Bearer ok`)."
+                        "content": "Fixed `add` in `src/lib.rs` using surgical `edit` (preserving `cancel_token` and `Bearer ok`)."
                     },
                     "finish_reason": "stop"
                 }],

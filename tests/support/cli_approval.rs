@@ -30,7 +30,7 @@ async fn check_switch(resume: bool, process_yes: bool) {
             let choice = match step {
                 Some(n @ (0 | 2 | 4)) => {
                     let args = json!({"path":format!("edit-{n}.txt"),"content":"approved"});
-                    json!({"delta":{"tool_calls":[{"index":0,"id":format!("call-{n}"),"type":"function","function":{"name":"write_file","arguments":args.to_string()}}]},"finish_reason":"tool_calls"})
+                    json!({"delta":{"tool_calls":[{"index":0,"id":format!("call-{n}"),"type":"function","function":{"name":"write","arguments":args.to_string()}}]},"finish_reason":"tool_calls"})
                 }
                 _ => json!({"delta":{"content":"done"},"finish_reason":"stop"}),
             };
@@ -154,7 +154,7 @@ async fn serve_route(label: &'static str) -> String {
             let choice = if step % 2 == 1 {
                 let path = format!("{label}-{step}.txt");
                 let args = json!({"path":path,"content":"approved"});
-                json!({"delta":{"tool_calls":[{"index":0,"id":path,"type":"function","function":{"name":"write_file","arguments":args.to_string()}}]},"finish_reason":"tool_calls"})
+                json!({"delta":{"tool_calls":[{"index":0,"id":path,"type":"function","function":{"name":"write","arguments":args.to_string()}}]},"finish_reason":"tool_calls"})
             } else {
                 json!({"delta":{"content":label},"finish_reason":"stop"})
             };

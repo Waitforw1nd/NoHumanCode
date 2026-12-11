@@ -8,21 +8,18 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-pub(crate) const FILES_PLUGIN_VERSION: &str = "1.2.0";
-pub(crate) const SHELL_PLUGIN_VERSION: &str = "1.0.0";
-pub(crate) const SHELL_TOOLS: [&str; 1] = ["run_command"];
-pub(crate) const FILE_TOOLS: [&str; 4] = ["read_file", "write_file", "list_files", "search_files"];
+pub(crate) const FILES_PLUGIN_VERSION: &str = "2.0.0";
+pub(crate) const SHELL_PLUGIN_VERSION: &str = "2.0.0";
+pub(crate) const SHELL_TOOLS: [&str; 1] = ["bash"];
+pub(crate) const FILE_TOOLS: [&str; 6] = ["read", "write", "edit", "ls", "glob", "grep"];
 pub(crate) const COMPAT_TOOLS: [&str; 1] = ["run_wasm"];
 
 fn is_file_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "write_file" | "edit_file" | "list_files" | "search_files" | "glob_files"
-    )
+    FILE_TOOLS.contains(&crate::tool_results::canonical_tool_name(name))
 }
 
 fn is_shell_tool(name: &str) -> bool {
-    name == "run_command"
+    crate::tool_results::is_bash(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,9 +173,9 @@ impl ToolRuntime {
             bail!("未知工具");
         }
         ensure!(
-            workspace::definitions(task)
-                .iter()
-                .any(|def| def["function"]["name"] == name),
+            workspace::definitions(task).iter().any(
+                |def| def["function"]["name"] == crate::tool_results::canonical_tool_name(name)
+            ),
             "工具未获任务授权"
         );
         let (enabled, count) = if is_shell {
@@ -287,11 +284,13 @@ mod tests {
         task.spec.allow_commands = false;
         let runtime = ToolRuntime::builtin().unwrap();
         for name in [
-            "write_file",
-            "edit_file",
+            "write",
+            "edit",
             "computer_save_as",
-            "run_command",
+            "bash",
             "mcp__demo__write",
+            "write_file",
+            "run_command",
         ] {
             assert!(matches!(
                 crate::store::evaluate_tool_policy(&task, name),
@@ -300,12 +299,15 @@ mod tests {
             assert!(runtime.acquire(&task, name, || Ok(())).is_err());
         }
         for name in [
-            "todo_read",
-            "todo_write",
-            "read_file",
+            "todoPlan",
+            "read",
             "explore_files",
-            "search_files",
-            "glob_files",
+            "grep",
+            "glob",
+            "ls",
+            "gitStatus",
+            "read_file",
+            "todo_write",
         ] {
             assert_eq!(
                 crate::store::evaluate_tool_policy(&task, name),
@@ -314,23 +316,25 @@ mod tests {
         }
         let write = json!({"path":"denied.txt","content":"not written"});
         assert!(
-            crate::workspace::execute(&task, "write_file", &write)
+            crate::workspace::execute(&task, "write", &write)
                 .await
                 .is_err()
         );
         assert!(
-            crate::workspace::execute(&task, "run_command", &json!({"command":"echo blocked"}))
+            crate::workspace::execute(&task, "bash", &json!({"command":"echo blocked"}))
                 .await
                 .is_err()
         );
         assert!(!temp.path().join("denied.txt").exists());
         task.spec.write_scopes = vec!["*".into()];
         task.spec.allow_commands = true;
-        assert!(runtime.acquire(&task, "write_file", || Ok(())).is_ok());
-        assert_eq!(
-            crate::store::evaluate_tool_policy(&task, "run_command"),
-            PolicyDecision::RequireApproval
-        );
+        assert!(runtime.acquire(&task, "write", || Ok(())).is_ok());
+        for name in ["bash", "run_command"] {
+            assert_eq!(
+                crate::store::evaluate_tool_policy(&task, name),
+                PolicyDecision::RequireApproval
+            );
+        }
     }
 
     #[tokio::test]
@@ -342,19 +346,56 @@ mod tests {
 
         let defs = runtime.definitions(&task).unwrap();
         assert!(defs.iter().all(|d| d["function"]["name"] != "run_wasm"));
-        assert!(defs.iter().any(|d| d["function"]["name"] == "read_file"));
-        assert!(defs.iter().any(|d| d["function"]["name"] == "run_command"));
+        assert!(defs.iter().any(|d| d["function"]["name"] == "read"));
+        assert!(defs.iter().any(|d| d["function"]["name"] == "bash"));
+        assert!(defs.iter().all(|d| d["function"]["name"] != "read_file"));
 
-        let (lease, tag) = runtime.acquire(&task, "read_file", || Ok(42)).unwrap();
+        let (lease, tag) = runtime.acquire(&task, "read", || Ok(42)).unwrap();
         assert_eq!(tag, 42);
         let out = lease
             .execute(&task, &json!({"path": "hello.txt"}))
             .await
             .unwrap();
-        assert!(out["content"].as_str().unwrap().contains("peach"));
+        assert_eq!(out["content"], "1: peach\n");
+
+        // A call persisted under the legacy name still runs with its legacy arguments.
+        let (lease, ()) = runtime.acquire(&task, "read_file", || Ok(())).unwrap();
+        let out = lease
+            .execute(
+                &task,
+                &json!({"path": "hello.txt", "start_line": 1, "end_line": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "1: peach\n");
+
+        // An approval recorded before ADR-020 keeps its legacy name on the lease, so its legacy
+        // arguments still apply: `old_string` becomes `edits[]`, `timeout_seconds` stays a limit.
+        let (lease, ()) = runtime.acquire(&task, "edit_file", || Ok(())).unwrap();
+        lease
+            .execute(
+                &task,
+                &json!({"path": "hello.txt", "old_string": "peach", "new_string": "plum"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
+            "plum"
+        );
+        #[cfg(unix)]
+        {
+            let (lease, ()) = runtime.acquire(&task, "run_command", || Ok(())).unwrap();
+            let out = lease
+                .execute(&task, &json!({"command": "sleep 5", "timeout_seconds": 1}))
+                .await
+                .unwrap();
+            assert!(out["exit_code"].is_null());
+            assert!(out["output"].as_str().unwrap().contains("运行满 1 秒"));
+        }
 
         runtime.disable_builtin_files().unwrap();
-        assert!(runtime.acquire(&task, "read_file", || Ok(())).is_err());
-        assert!(runtime.acquire(&task, "run_command", || Ok(())).is_ok());
+        assert!(runtime.acquire(&task, "read", || Ok(())).is_err());
+        assert!(runtime.acquire(&task, "bash", || Ok(())).is_ok());
     }
 }

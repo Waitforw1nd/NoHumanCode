@@ -95,7 +95,7 @@ async fn model(State(f): State<Fixture>, headers: HeaderMap, Json(body): Json<Va
     } else if f.scenario == Scenario::Rotate && attempt < 4 {
         frames.push(delta(
             json!({"tool_calls":[{"index":0,"id":format!("read-{attempt}"),"type":"function",
-            "function":{"name":"todo_read","arguments":"{}"}}]}),
+            "function":{"name":"ls","arguments":"{}"}}]}),
             Some("tool_calls"),
         ));
     } else {

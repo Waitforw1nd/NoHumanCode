@@ -80,7 +80,7 @@ Coda Harness 有两种形态，共用本仓库的 Agent 内核：
 
 **路径与凭据类文件（D1）。** 只接受工程内路径，可以是相对路径，也可以是指向工程内的绝对路径。`.env`、`.env.*`、`*.pem`、`*.key`、`.ssh/`、`.aws/`、`.git/` 默认不可读写。
 
-**旧名兼容。** CLI 会话历史里的旧工具名（`read_file`、`write_file`、`edit_file`、`list_files`、`glob_files`、`search_files`、`run_command`、`git_status`、`todo_write`、`todo_read`）保留一个版本的映射。恢复待审批的调用或续接旧会话时按映射改名；模型侧只声明新名。
+**旧名兼容。** CLI 会话历史里的旧工具名（`read_file`、`write_file`、`edit_file`、`list_files`、`glob_files`、`search_files`、`run_command`、`git_status`、`todo_write`）保留一个版本，作为新名的别名：审批分级、预览、执行与 `/todos` 恢复都按新名处理，旧参数在执行前转换为新参数（如 `start_line`/`end_line` 转为 `offset`/`limit`，`old_string`/`new_string` 转为 `edits[]`）。会话历史、审批记录与检查点不改写，因为审批绑定的摘要包含工具名与参数，改写会让待审批调用失效。模型侧只声明新名。`todo_read` 没有后继：计划随 `todoPlan` 的结果留在会话历史里。
 
 **`explore_files`、`explore_parallel`** 暂作为 CLI 扩展工具保留原名，是否并入 `subAgent` 在 S7-T5 评估（D7）。
 

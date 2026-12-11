@@ -182,9 +182,7 @@ impl Engine {
                 .composition
                 .computer
                 .save_enabled_for(Path::new(&task.workspace))
-                && available
-                    .iter()
-                    .any(|t| t["function"]["name"] == "write_file");
+                && available.iter().any(|t| t["function"]["name"] == "write");
             available.extend(
                 crate::computer::definitions()
                     .into_iter()
@@ -200,7 +198,7 @@ impl Engine {
             available.push(crate::workspace::parallel_exploration_definition());
             for tool in crate::workspace::definitions(task) {
                 if let Some(name) = tool["function"]["name"].as_str()
-                    && matches!(name, "git_status" | "todo_write" | "todo_read")
+                    && matches!(name, "gitStatus" | "todoPlan")
                     && !available
                         .iter()
                         .any(|existing| existing["function"]["name"] == name)

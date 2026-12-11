@@ -143,10 +143,11 @@ coda jobs --session $session continue $c.id
 `submit` 返回批次和子任务 ID；相同提交键和输入在同一会话内可重复使用。`continue` 先推进指定任务所需的前置分支，再读取它们已保存的摘要和证据。依赖必须来自同一项目、工作区和会话内已提交的批次。进程退出后可再次运行同一条命令。[Sprint 05](docs/sprints/SPRINT-05-parallel-exploration.md#s5-t2)
 
 - **工程级内建工具集**：
-  - `.gitignore` 感知的高速检索：`glob_files`（递归通配发现）与 `search_files`（正则/字面量及上下文行搜索）
+  - 工具名与参数和 Coda 桌面 Harness 一致（契约见 [ADR-020](docs/ARCHITECTURE-DECISIONS.md)）。旧名 `read_file`、`edit_file`、`run_command` 等保留一个版本作别名，只用于续跑旧会话与处理旧审批，模型只看到新名。
+  - `.gitignore` 感知的检索：`glob`（按修改时间排序的通配发现）与 `grep`（Rust regex 或 `literal` 字面量，可带上下文行，输出 `路径:行号: 内容`）；`ls` 列单个目录。
   - `explore_files` 可把关于 1–4 个指定源码文件的问题交给一次独立模型请求。每个文件最多取前 800 行及 8 KiB 的带行号文本，主会话收到最多 4 KiB 的摘要。模型请求沿用当前任务的路由、网络授权和预算。例如可运行 `coda ask "请用 explore_files 阅读 src/store.rs 和 src/engine.rs，解释任务如何恢复，引用相关行号。"`。
-  - 精准读写与补丁编辑：`read_file`（带行号分页读取）、`edit_file`（支持单处精确替换、`edits` 批量替换与多 Hunk Unified `patch` 模式，自动适配 CRLF/LF 并生成行级 Diff）、`write_file`（原子写盘）
-  - 仓库状态、任务规划与受控终端：`git_status`（结构化工作区变更洞察）、`todo_write` / `todo_read`（多步工程任务清单追踪）、`run_command`（Windows JobObject 受控 PowerShell 子进程树回收）
+  - 读写与编辑：`read`（带行号分页，每页最多 2000 行或 50 KB，用 `offset` 续读；文件上限 4 MiB）、`edit`（`edits[]` 多处替换，都对原文匹配、不得重叠；精确匹配失败时按 Unicode 兼容等价、弯引号与破折号、行尾空白放宽匹配；无论哪种都只替换匹配到的原文，其余字节、BOM 与换行原样保留）、`write`（原子写盘）。凭据类文件（`.env`、私钥、`.ssh/` 等）一律拒绝读写。
+  - 仓库状态、任务规划与受控终端：`gitStatus`（结构化工作区变更）、`todoPlan`（整份替换的任务清单）、`bash`（Windows 优先 Git Bash、没有时用 PowerShell；stdout 与 stderr 合并，只回最后 2000 行或 50 KB，完整输出另存临时文件（保留 24 小时）；不带 `timeout` 时最长 600 秒且连续 120 秒无输出即结束，`timeout` 为 1–600 秒硬上限；名称含 KEY、TOKEN、SECRET 的环境变量不传给子进程）
 - **标准 MCP（Model Context Protocol）stdio 生态**：
   - 自动发现工作区 `.mcp.json` 或 `.coda/mcp.json` 中配置的本地 MCP Server，通过标准 JSON-RPC 2.0 stdio 协议动态注册外部工具（`mcp__<server>__<tool>`），并统一纳入宿主机审批与安全审计闭环。同一 Engine 中的同一会话复用服务连接和工具定义，工具可在多轮调用间保留进程内状态。
 - **副作用可审阅、可回滚与长上下文韧性**：

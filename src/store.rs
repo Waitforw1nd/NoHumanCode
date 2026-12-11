@@ -9,21 +9,21 @@ pub(crate) const MEDIA_TASKS_MIGRATION_ID: &str = "media-tasks-v20";
 
 fn is_readonly_file_tool(name: &str) -> bool {
     matches!(
-        name,
-        "read_file"
+        crate::tool_results::canonical_tool_name(name),
+        "read"
             | "explore_files"
             | "explore_parallel"
-            | "list_files"
-            | "search_files"
-            | "glob_files"
-            | "git_status"
-            | "todo_write"
+            | "ls"
+            | "grep"
+            | "glob"
+            | "gitStatus"
+            | "todoPlan"
             | "todo_read"
     )
 }
 
 fn is_file_mutation_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "computer_save_as")
+    crate::tool_results::is_file_mutation(name)
 }
 
 fn is_authorized_mcp_tool(task: &Task, name: &str) -> bool {
@@ -34,10 +34,17 @@ fn is_known_task_tool(task: &Task, name: &str) -> bool {
     if crate::tool_results::is_exploration(name) || crate::tool_results::is_computer(name) {
         return task.spec.tools;
     }
-    crate::workspace::definitions(task)
-        .iter()
-        .any(|tool| tool["function"]["name"] == name)
-        || is_authorized_mcp_tool(task, name)
+    offers_builtin_tool(task, name) || is_authorized_mcp_tool(task, name)
+}
+
+/// Legacy names count as their successors (ADR-020). `todo_read` has no successor but stays
+/// known for one release so an unanswered call in an old session can still be closed.
+fn offers_builtin_tool(task: &Task, name: &str) -> bool {
+    let canonical = crate::tool_results::canonical_tool_name(name);
+    (canonical == "todo_read" && task.spec.tools)
+        || crate::workspace::definitions(task)
+            .iter()
+            .any(|tool| tool["function"]["name"] == canonical)
 }
 
 pub(crate) fn evaluate_tool_policy(task: &Task, name: &str) -> approval::PolicyDecision {
@@ -563,9 +570,7 @@ impl Store {
         let mut durable = legacy_task_row(&tx, &caller.id)?;
         if safe_task_value(caller)?["messages"] != safe_task_value(&durable)?["messages"]
             || caller.run_id != durable.run_id
-            || !crate::workspace::definitions(&durable)
-                .iter()
-                .any(|tool| tool["function"]["name"] == name)
+            || !offers_builtin_tool(&durable, name)
         {
             return Err(ToolResultError::Conflict.into());
         }
@@ -1628,7 +1633,7 @@ impl Store {
         let config = crate::project_config::config_tx(&tx, &session.project_id)?;
         crate::project_config::bind_task_tx(&tx, &task, &session.project_id, config.revision)?;
         crate::network_authorization::bind_task_tx(&tx, &task)?;
-        // Compaction can remove the original todo_write call. Keep its materialized value.
+        // Compaction can remove the original todoPlan call. Keep its materialized value.
         tx.execute(
             "INSERT INTO config(id,value) VALUES (?1,?2)",
             params![
@@ -2396,9 +2401,9 @@ impl Store {
             None
         };
         let record = approval::ApprovalRecord {
-            network_notice: (tool_name == "run_command")
+            network_notice: crate::tool_results::is_bash(tool_name)
                 .then(approval::CommandNetworkNotice::default),
-            command_network_ack: if tool_name == "run_command" {
+            command_network_ack: if crate::tool_results::is_bash(tool_name) {
                 approval::CommandNetworkAck::Required
             } else {
                 approval::CommandNetworkAck::NotRequired
@@ -2501,12 +2506,12 @@ impl Store {
                 false,
             )?;
         }
-        if acknowledge_command_network && current.tool_name != "run_command" {
+        if acknowledge_command_network && !crate::tool_results::is_bash(&current.tool_name) {
             return Err(
                 approval::ApprovalError::InvalidNetworkAcknowledgement { id: current.id }.into(),
             );
         }
-        if approved && current.tool_name == "run_command" {
+        if approved && crate::tool_results::is_bash(&current.tool_name) {
             if current.execution_state == approval::ExecutionState::Unknown {
                 return Err(approval::ApprovalError::UnknownResult { id: current.id }.into());
             }
@@ -2724,7 +2729,7 @@ impl Store {
             current.execution_state == approval::ExecutionState::NotStarted,
             "审批执行状态不可领取"
         );
-        if current.tool_name == "run_command"
+        if crate::tool_results::is_bash(&current.tool_name)
             && current.command_network_ack != approval::CommandNetworkAck::Acknowledged
         {
             return Err(
@@ -2734,7 +2739,8 @@ impl Store {
         crate::project_config::validate_task_tx(&tx, task, true, false)?;
         if is_file_mutation_tool(tool_name) {
             crate::plugin_management::ensure_files_enabled_tx(&tx)?;
-        } else if tool_name == "run_command" || is_authorized_mcp_tool(task, tool_name) {
+        } else if crate::tool_results::is_bash(tool_name) || is_authorized_mcp_tool(task, tool_name)
+        {
             crate::plugin_management::ensure_plugin_enabled_tx(
                 &tx,
                 crate::plugin_management::BUILTIN_SHELL_ID,
@@ -3197,11 +3203,15 @@ fn command_message(task: &Task) -> String {
 
 fn restore_session_todos(db: &Connection, task: &Task) -> Result<()> {
     // Tool receipts survive model-history compaction. A successful empty list also wins.
+    // `todoPlan` results carry `items`; receipts written before ADR-020 carry `todos`.
     let latest: Option<String> = db.query_row(
-        "SELECT json_extract(data,'$.result.todos') FROM events \
+        "SELECT COALESCE(json_extract(data,'$.result.items'), json_extract(data,'$.result.todos')) \
+         FROM events \
          WHERE session_id=(SELECT id FROM sessions WHERE legacy_run_id=?1) AND kind='tool_result' \
-         AND json_extract(data,'$.name')='todo_write' AND json_extract(data,'$.origin')='read_completed' \
-         AND json_type(data,'$.result.todos')='array' ORDER BY seq DESC LIMIT 1",
+         AND json_extract(data,'$.name') IN ('todoPlan','todo_write') \
+         AND json_extract(data,'$.origin')='read_completed' \
+         AND 'array' IN (json_type(data,'$.result.items'), json_type(data,'$.result.todos')) \
+         ORDER BY seq DESC LIMIT 1",
         [&task.run_id], |r| r.get(0)).optional()?;
     let snapshot = match latest {
         Some(value) => Some(value),
@@ -4817,6 +4827,25 @@ impl crate::media::MediaTaskRepository for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_tool_names_stay_known_for_old_sessions() {
+        let task = sample_task("t", "r", ".", "p");
+        for name in [
+            "read",
+            "read_file",
+            "edit_file",
+            "run_command",
+            "todo_write",
+            "todo_read",
+        ] {
+            assert!(is_known_task_tool(&task, name), "{name}");
+        }
+        assert!(!is_known_task_tool(&task, "run_wasm"));
+        let mut no_tools = task.clone();
+        no_tools.spec.tools = false;
+        assert!(!is_known_task_tool(&no_tools, "todo_read"));
+    }
 
     fn sample_route() -> Route {
         Route {

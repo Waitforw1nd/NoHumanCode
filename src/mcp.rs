@@ -861,7 +861,7 @@ fn is_sensitive_env_var(name: &str) -> bool {
     upper.contains("KEY") || upper.contains("SECRET") || upper.contains("TOKEN")
 }
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(raw) = path.to_str() {
@@ -927,7 +927,9 @@ fn resolve_mcp_program_and_args(
             }
         }
         #[cfg(windows)]
-        if let Ok(fallback) = crate::command_execution::resolve_shell(&workspace_canon) {
+        if let Some(fallback) = crate::command_execution::resolve_powershell()
+            .filter(|program| !program.starts_with(&workspace_canon))
+        {
             return (strip_verbatim_prefix(fallback), effective_args);
         }
     }

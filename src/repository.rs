@@ -521,7 +521,7 @@ impl<'a> Repository<'a> {
                 .optional()?
         };
         if let Some((digest, version)) = &sidecar
-            && (record.tool_name != "run_command"
+            && (!crate::tool_results::is_bash(&record.tool_name)
                 || digest != &record.binding_digest
                 || *version != 1)
         {
@@ -530,7 +530,7 @@ impl<'a> Repository<'a> {
             }
             .into());
         }
-        if record.tool_name == "run_command" {
+        if crate::tool_results::is_bash(&record.tool_name) {
             record.network_notice = Some(CommandNetworkNotice::default());
             record.command_network_ack = if sidecar.is_some() {
                 CommandNetworkAck::Acknowledged

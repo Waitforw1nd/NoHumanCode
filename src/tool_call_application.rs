@@ -20,9 +20,10 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const TOOL_OUTPUT_MAX_CHARS: usize = 32_000;
-const TOOL_OUTPUT_HEAD_CHARS: usize = 16_000;
-const TOOL_OUTPUT_TAIL_CHARS: usize = 8_000;
+// Fits one ADR-020 page (2000 lines or 50 KB) plus its JSON escaping.
+const TOOL_OUTPUT_MAX_CHARS: usize = 64_000;
+const TOOL_OUTPUT_HEAD_CHARS: usize = 32_000;
+const TOOL_OUTPUT_TAIL_CHARS: usize = 16_000;
 
 /// Keep every branch identifiable even when the JSON exceeds the tool-message limit.
 pub(crate) fn parallel_result_content(batch_id: &str, mut branches: Vec<Value>) -> String {
@@ -463,7 +464,8 @@ impl ToolCallApplication {
                 ApprovalStatus::Pending => anyhow::bail!("审批仍在等待"),
             };
         }
-        if matches!(name, "git_status" | "todo_write" | "todo_read") {
+        let canonical = crate::tool_results::canonical_tool_name(name);
+        if matches!(canonical, "gitStatus" | "todoPlan") {
             let files_open = self
                 .tool_runtime
                 .with_files_control(|c| Ok(c.snapshot().admission_open))?;
@@ -471,7 +473,7 @@ impl ToolCallApplication {
             ensure!(
                 crate::workspace::definitions(task)
                     .iter()
-                    .any(|t| t["function"]["name"] == name),
+                    .any(|t| t["function"]["name"] == canonical),
                 "模型请求了未授权的工具"
             );
             self.project.validate_files_read(task)?;
@@ -492,9 +494,9 @@ impl ToolCallApplication {
                         .save_enabled_for(std::path::Path::new(&task.workspace)),
                 "当前工作区未授权使用桌面保存工具"
             );
-            "write_file"
+            "write"
         } else {
-            name
+            canonical
         };
         ensure!(
             self.tool_runtime
@@ -510,16 +512,7 @@ impl ToolCallApplication {
         match self.approval.evaluate(task, name) {
             PolicyDecision::Allow => {
                 let (lease, _) = self.tool_runtime.acquire(task, name, || {
-                    if matches!(
-                        name,
-                        "read_file"
-                            | "list_files"
-                            | "search_files"
-                            | "glob_files"
-                            | "git_status"
-                            | "todo_write"
-                            | "todo_read"
-                    ) {
+                    if matches!(canonical, "read" | "ls" | "grep" | "glob") {
                         self.project.validate_files_read(task)
                     } else {
                         Ok(())
@@ -549,8 +542,15 @@ impl ToolCallApplication {
                 match status {
                     ApprovalStatus::Approved => {
                         let approval_task = transient_approval_task(task, call, name, args)?;
+                        // The lease keeps the recorded name so a legacy call's arguments are
+                        // still converted before execution (ADR-020).
+                        let lease_name = if name == "computer_save_as" {
+                            capability
+                        } else {
+                            name
+                        };
                         let (lease, claimed) =
-                            self.tool_runtime.acquire(task, capability, || {
+                            self.tool_runtime.acquire(task, lease_name, || {
                                 self.approval
                                     .claim(&approval_task, tool_call_id, name, args)
                             })?;
@@ -637,7 +637,7 @@ impl ToolCallApplication {
         lease: ToolLease,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let is_file_mutation = matches!(name, "write_file" | "edit_file" | "computer_save_as");
+        let is_file_mutation = crate::tool_results::is_file_mutation(name);
         let _workspace_gate = if is_file_mutation {
             Some(self.workspace.gate.lock().await)
         } else {
@@ -765,7 +765,7 @@ impl ToolCallApplication {
         let (result, succeeded) = match execution {
             Ok(value) => (truncate_tool_value(value, keys), true),
             Err(error)
-                if name == "run_command"
+                if crate::tool_results::is_bash(name)
                     && error.chain().any(|cause| {
                         cause.is::<crate::command_execution::CommandOutcomeUnknown>()
                     }) =>

@@ -2135,7 +2135,7 @@ async fn decide_approval(
     let approved = matches!(body.decision, ApprovalDecision::Approve);
     if body.acknowledge_command_network {
         let approval = app.engine.approvals().get(&id).map_err(approval_error)?;
-        if approval.tool_name != "run_command" || !approved {
+        if !crate::tool_results::is_bash(&approval.tool_name) || !approved {
             return Err(ApiError::with_code(
                 StatusCode::BAD_REQUEST,
                 ErrorCode::RequestFailed,
