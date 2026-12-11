@@ -127,3 +127,9 @@ Windows Job Object、PowerShell 和控制台处理按 Windows 条件编译。Uni
 CLI 在本机可信调用路径为单轮选择 Act、Plan、Review 或项目说明生成。工程授权仍在内核及持久化事务中核对。Plan 与 Review 仅能读工程、操作任务清单；生成说明的写范围限定为根目录 AGENTS.md。上一轮的只读约束不会改写工程配置，旧调用方可以继续按原契约继承权限。
 
 分叉在单个数据库事务中复制已收束的历史、会话和回合身份及清单基线。两条会话共享工程目录，各自记录后续回合、审批与文件还原。只读诊断单独打开既有数据库；主动 MCP 握手须显式指定 `--probe`。裸 `coda` 继续启动 Host，非交互问答复用 `ask` 及其现有最终 JSON。
+
+## ADR-020 独立 CLI 与桌面 Harness 的统一工具契约（提议，2026-12-11）
+
+> 状态：提议，待确认。编号 018、019 已由本地分支 `feat/cliModelCompaction` 使用，本条从 020 起。
+
+独立 CLI 的内建工具改用 Coda 桌面 Harness 的工具名与参数：`read`、`write`、`edit`、`ls`、`glob`、`grep`、`bash`、`bashOutput`、`bashStop`、`todoPlan`、`gitStatus`，参数为小驼峰。行为取两边较好的一方：`read` 带行号且正文只返回一份；`write`、`edit` 返回 diff；`edit` 只保留 `edits[]` 写法，支持 `replaceAll` 与宽松匹配；`glob`、`grep` 默认按 `.gitignore` 过滤；`bash` 合并输出、保留尾部，不传超时时按无输出时长停止，并支持后台服务。凭据类文件默认不可读写。两边各自实现同一份规格，本条不合并代码。CLI 历史会话里的旧工具名保留一个版本的映射。逐项参数与待确认决策见 [Sprint 07](sprints/SPRINT-07-harness-parity.md#2-统一工具契约)。

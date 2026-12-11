@@ -9,7 +9,7 @@
 | 指标 | 状态 |
 | :--- | :--- |
 | **最新基线** | [Baseline 8](BASELINE-CHANGELOG.md)，本机验收的 S6-T1 累计补丁已固定为本地集成分支的提交 `1d5ea925`；上一基线为 `b55e04e5`。 |
-| **持久化版本** | SQLite v19，事件格式 v1。 |
+| **持久化版本** | SQLite v20，事件格式 v1。 |
 | **当前阶段** | **Stage 1.5：CLI 编程工作台旗舰体验打磨与运行时加固**（Desktop GUI 暂缓至 Stage 2） |
 | **当前迭代** | [S6-T2 定向另存为](sprints/SPRINT-06-windows-computer.md#s6-t2--定向另存为) 已通过本机自动化门禁（236 通过、0 失败、1 忽略）。真实记事本另存为与读回仍待独占 Windows 交互桌面验收；未登记新基线。 |
 | **Baseline 8 门禁** | Windows/MSVC 的 `fmt`、`check`、`clippy -D warnings` 和 `test` 均以 0 退出。默认测试 227 通过、0 失败、1 忽略。 |
@@ -40,6 +40,7 @@
 
 ## 3. 中长期迭代路线图队列 (Product Backlog)
 
+- **Sprint 07 · Harness 功能对齐（规划中，设计待确认）**：独立 CLI 向 Coda 桌面 Harness 对齐，先统一工具契约（ADR-020），再补会话目标、后台服务、提问与权限三档、子代理及第二批能力。[范围和验收设计](sprints/SPRINT-07-harness-parity.md)
 - Windows Computer 后续按控件定向操作、记事本保存核验、图片通道分片推进。[范围和验收设计](sprints/SPRINT-06-windows-computer.md)
 - **Stage 2 储备：原生桌面审阅工作台 (Desktop GUI)**
   - 待 Stage 1.5 CLI 核心与协议事件全部稳固后，基于 `coda-protocol` 与 `coda serve` 启动多文件 Diff 审阅界面。
