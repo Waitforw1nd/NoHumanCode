@@ -20,7 +20,12 @@ use std::{
 };
 
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Default excerpt size for `explore_files`.
 const DEFAULT_READ_MAX_LINES: usize = 800;
+/// One `read`, `grep` or `bash` page (ADR-020).
+const PAGE_MAX_LINES: usize = 2000;
+const PAGE_MAX_BYTES: usize = 50 * 1024;
+const LS_DEFAULT_LIMIT: usize = 500;
 const DIFF_PREVIEW_MAX_BYTES: usize = 64 * 1024;
 const MAX_GITIGNORE_BYTES: u64 = 256 * 1024;
 const MAX_TODOS_PER_RUN: usize = 200;
@@ -48,7 +53,13 @@ pub fn clear_todo_cache_for_run(run_id: &str) {
     guard.remove(run_id);
 }
 
-pub(crate) fn set_session_todos(run_id: &str, todos: Vec<TodoItem>) {
+pub(crate) fn set_session_todos(run_id: &str, mut todos: Vec<TodoItem>) {
+    // Receipts written before ADR-020 use `in_progress`.
+    for item in &mut todos {
+        if item.status == "in_progress" {
+            item.status = "inProgress".into();
+        }
+    }
     todo_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -67,11 +78,12 @@ pub fn todos_for_task(task: &Task) -> Vec<TodoItem> {
             continue;
         }
         for call in msg.tool_calls().rev() {
-            if call.name != "todo_write" {
+            let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
                 continue;
-            }
-            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments)
-                && let Ok(items) = parse_todo_items(&args)
+            };
+            let (name, args) = canonical_call(&call.name, &args);
+            if name == "todoPlan"
+                && let Ok((_, items)) = parse_todo_plan(&args)
             {
                 let mut guard = todo_store().lock().unwrap_or_else(|e| e.into_inner());
                 guard.insert(task.run_id.clone(), items.clone());
@@ -82,61 +94,83 @@ pub fn todos_for_task(task: &Task) -> Vec<TodoItem> {
     Vec::new()
 }
 
-fn parse_todo_items(args: &Value) -> Result<Vec<TodoItem>> {
+fn parse_todo_plan(args: &Value) -> Result<(Option<String>, Vec<TodoItem>)> {
+    let title = match args.get("title").filter(|v| !v.is_null()) {
+        Some(value) => {
+            let title = value.as_str().context("title 必须是字符串")?.trim();
+            ensure!(title.chars().count() <= 60, "title 不能超过 60 个字符");
+            (!title.is_empty()).then(|| title.to_owned())
+        }
+        None => None,
+    };
     let list = args
-        .get("todos")
+        .get("items")
         .and_then(Value::as_array)
-        .context("缺少 todos 数组")?;
+        .context("缺少 items 数组")?;
     ensure!(
         list.len() <= MAX_TODOS_PER_RUN,
-        "todos 项数量超出上限 ({MAX_TODOS_PER_RUN})"
+        "items 数量超出上限 ({MAX_TODOS_PER_RUN})"
     );
-    let mut items = Vec::with_capacity(list.len());
-    for raw in list {
-        let id = raw["id"]
-            .as_str()
-            .context("todo 项缺少 id")?
-            .trim()
-            .to_owned();
-        ensure!(!id.is_empty(), "todo 项 id 不能为空");
+    let mut items: Vec<TodoItem> = Vec::with_capacity(list.len());
+    for (index, raw) in list.iter().enumerate() {
         let content = raw["content"]
             .as_str()
-            .context("todo 项缺少 content")?
+            .context("items 项缺少 content")?
             .trim()
             .to_owned();
-        ensure!(!content.is_empty(), "todo 项 content 不能为空");
-        let status = raw["status"]
+        ensure!(!content.is_empty(), "items 项 content 不能为空");
+        let status = match raw["status"]
             .as_str()
-            .context("todo 项缺少 status")?
+            .context("items 项缺少 status")?
             .trim()
-            .to_owned();
-        ensure!(
-            matches!(status.as_str(), "pending" | "in_progress" | "completed"),
-            "无效的 todo status：{status}（允许 pending | in_progress | completed）"
-        );
+        {
+            "pending" => "pending",
+            "inProgress" | "in_progress" => "inProgress",
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            other => bail!(
+                "无效的步骤状态：{other}（允许 pending | inProgress | completed | cancelled）"
+            ),
+        };
+        let mut id = match raw.get("id").filter(|v| !v.is_null()) {
+            Some(value) => value
+                .as_str()
+                .context("items 项 id 必须是字符串")?
+                .trim()
+                .to_owned(),
+            None => String::new(),
+        };
+        if id.is_empty() {
+            id = (index + 1).to_string();
+        }
+        if items.iter().any(|item| item.id == id) {
+            id = format!("{id}_{}", index + 1);
+        }
         items.push(TodoItem {
             id,
             content,
-            status,
+            status: status.into(),
         });
     }
-    Ok(items)
+    Ok((title, items))
 }
 
-fn todo_response(run_id: &str, items: &[TodoItem]) -> Value {
-    let pending = items.iter().filter(|t| t.status == "pending").count();
-    let in_progress = items.iter().filter(|t| t.status == "in_progress").count();
-    let completed = items.iter().filter(|t| t.status == "completed").count();
-    json!({
-        "run_id": run_id,
-        "todos": items,
+fn todo_response(title: Option<&str>, items: &[TodoItem]) -> Value {
+    let count = |status: &str| items.iter().filter(|t| t.status == status).count();
+    let mut out = json!({
+        "items": items,
         "summary": {
             "total": items.len(),
-            "pending": pending,
-            "in_progress": in_progress,
-            "completed": completed
+            "pending": count("pending"),
+            "inProgress": count("inProgress"),
+            "completed": count("completed"),
+            "cancelled": count("cancelled")
         }
-    })
+    });
+    if let Some(title) = title {
+        out["title"] = json!(title);
+    }
+    out
 }
 
 pub struct FileMutationPreview {
@@ -149,6 +183,15 @@ pub struct FileMutationPreview {
 }
 
 pub(crate) fn read_safe_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    let bytes = read_file_bytes(path)?;
+    if let Some(bytes) = &bytes {
+        std::str::from_utf8(bytes).context("文件不是 UTF-8")?;
+    }
+    Ok(bytes)
+}
+
+/// Reads a regular project file of at most 4 MiB without requiring UTF-8.
+fn read_file_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -165,9 +208,7 @@ pub(crate) fn read_safe_file(path: &Path) -> Result<Option<Vec<u8>>> {
         );
     }
     ensure!(metadata.len() <= MAX_FILE_BYTES as u64, "文件大于 4 MiB");
-    let bytes = std::fs::read(path)?;
-    std::str::from_utf8(&bytes).context("文件不是 UTF-8")?;
-    Ok(Some(bytes))
+    Ok(Some(std::fs::read(path)?))
 }
 
 pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -284,7 +325,34 @@ pub fn within_write_scopes(normalized: &str, scopes: &[String]) -> bool {
     })
 }
 
+/// Accepts a project-relative path or an absolute path inside the project (ADR-020) and
+/// returns it project-relative; the project root itself becomes `.`.
+pub(crate) fn project_relative(root: &Path, raw: &str) -> Result<String> {
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Ok(raw.to_owned());
+    }
+    let canonical = root.canonicalize().context("工作目录不存在")?;
+    // Windows canonical paths carry a verbatim prefix that user-facing paths lack.
+    let plain = canonical
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(PathBuf::from);
+    let rest = [Some(root.to_path_buf()), Some(canonical.clone()), plain]
+        .into_iter()
+        .flatten()
+        .find_map(|base| path.strip_prefix(&base).ok())
+        .context("路径超出工作目录")?;
+    let rest = rest
+        .to_str()
+        .context("文件路径不是 UTF-8")?
+        .replace('\\', "/");
+    Ok(if rest.is_empty() { ".".into() } else { rest })
+}
+
 pub fn resolve(root: &Path, relative: &str, writing: bool, scopes: &[String]) -> Result<PathBuf> {
+    let relative = project_relative(root, relative)?;
+    let relative = relative.as_str();
     let normalized = scope_path(relative)?;
     ensure!(!forbidden(relative), "此路径不允许由文件工具访问");
     if writing {
@@ -379,467 +447,193 @@ fn bounded_diff(display_path: &str, before: &str, after: &str) -> String {
 }
 
 struct EditSpec {
-    old_string: String,
-    new_string: String,
+    old_text: String,
+    new_text: String,
     replace_all: bool,
 }
 
 fn parse_edit_specs(args: &Value) -> Result<Vec<EditSpec>> {
-    if let Some(edits) = args.get("edits").filter(|v| !v.is_null()) {
-        let list = edits.as_array().context("edits 必须是数组")?;
-        ensure!(!list.is_empty(), "edits 不能为空");
-        let mut parsed = Vec::with_capacity(list.len());
-        for item in list {
-            let old_string = item["old_string"]
-                .as_str()
-                .context("edits 项缺少 old_string")?
-                .to_owned();
-            let new_string = item["new_string"]
-                .as_str()
-                .context("edits 项缺少 new_string")?
-                .to_owned();
-            let replace_all = item["replace_all"].as_bool().unwrap_or(false);
-            ensure!(!old_string.is_empty(), "old_string 不能为空");
-            parsed.push(EditSpec {
-                old_string,
-                new_string,
-                replace_all,
-            });
-        }
-        return Ok(parsed);
-    }
-    let old_string = args["old_string"]
-        .as_str()
-        .context("缺少 old_string、edits 数组或 patch")?
-        .to_owned();
-    let new_string = args["new_string"]
-        .as_str()
-        .context("缺少 new_string")?
-        .to_owned();
-    let replace_all = args["replace_all"].as_bool().unwrap_or(false);
-    ensure!(!old_string.is_empty(), "old_string 不能为空");
-    Ok(vec![EditSpec {
-        old_string,
-        new_string,
-        replace_all,
-    }])
-}
-
-#[derive(Clone, Debug)]
-enum PatchOp {
-    Context { implicit_blank: bool },
-    Delete { no_newline: bool },
-    Insert { text: String, no_newline: bool },
-}
-
-#[derive(Clone, Debug)]
-struct PatchHunk {
-    old_start: Option<usize>,
-    old_lines: Vec<String>,
-    ops: Vec<PatchOp>,
-}
-
-fn strip_markdown_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```")
-        && let Some(newline_pos) = rest.find('\n')
-        && let Some(inner) = rest[newline_pos + 1..].strip_suffix("```")
-    {
-        return inner;
-    }
-    raw
-}
-
-fn parse_hunk_header(line: &str) -> Option<Option<usize>> {
-    if line.trim() == "@@" {
-        return Some(None);
-    }
-    let rest = line.strip_prefix("@@")?;
-    let end = rest.find("@@")?;
-    let inner = rest[..end].trim();
-    if inner.is_empty() {
-        return Some(None);
-    }
-    for token in inner.split_whitespace() {
-        if let Some(after_minus) = token.strip_prefix('-') {
-            let start_str = after_minus.split(',').next().unwrap_or(after_minus);
-            if let Ok(num) = start_str.parse::<usize>() {
-                return Some(Some(num));
-            }
-        }
-    }
-    Some(None)
-}
-
-fn finalize_hunk(mut hunk: PatchHunk, out: &mut Vec<PatchHunk>) -> Result<()> {
-    while matches!(
-        hunk.ops.last(),
-        Some(PatchOp::Context {
-            implicit_blank: true
-        })
-    ) {
-        hunk.ops.pop();
-        hunk.old_lines.pop();
-    }
-    ensure!(!hunk.ops.is_empty(), "patch 包含空的 @@ 差异块");
-    out.push(hunk);
-    Ok(())
-}
-
-fn parse_unified_hunks(raw_patch: &str) -> Result<Vec<PatchHunk>> {
-    let cleaned = strip_markdown_fence(raw_patch);
-    let mut hunks = Vec::new();
-    let mut current: Option<PatchHunk> = None;
-
-    for raw_line in cleaned.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if (line.starts_with("@@ ") || line.trim() == "@@")
-            && let Some(old_start) = parse_hunk_header(line)
-        {
-            if let Some(prev) = current.take() {
-                finalize_hunk(prev, &mut hunks)?;
-            }
-            current = Some(PatchHunk {
-                old_start,
-                old_lines: Vec::new(),
-                ops: Vec::new(),
-            });
-            continue;
-        }
-
-        let Some(ref mut hunk) = current else {
-            continue;
-        };
-
-        if line.starts_with("diff --git ") {
-            let finished = current.take().unwrap();
-            finalize_hunk(finished, &mut hunks)?;
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix(' ') {
-            hunk.old_lines.push(rest.to_owned());
-            hunk.ops.push(PatchOp::Context {
-                implicit_blank: false,
-            });
-        } else if let Some(rest) = line.strip_prefix('-') {
-            hunk.old_lines.push(rest.to_owned());
-            hunk.ops.push(PatchOp::Delete { no_newline: false });
-        } else if let Some(rest) = line.strip_prefix('+') {
-            hunk.ops.push(PatchOp::Insert {
-                text: rest.to_owned(),
-                no_newline: false,
-            });
-        } else if line.starts_with('\\') {
-            if let Some(PatchOp::Delete { no_newline } | PatchOp::Insert { no_newline, .. }) =
-                hunk.ops.last_mut()
-            {
-                *no_newline = true;
-            }
-        } else if line.is_empty() {
-            hunk.old_lines.push(String::new());
-            hunk.ops.push(PatchOp::Context {
-                implicit_blank: true,
-            });
-        } else {
-            bail!("patch 包含无法识别的差异行（缺少 ' '、'+' 或 '-' 前缀）：{line}");
-        }
-    }
-
-    if let Some(last) = current {
-        finalize_hunk(last, &mut hunks)?;
-    }
-
     ensure!(
-        !hunks.is_empty(),
-        "patch 中未找到有效的统一差异块（缺少 @@ ... @@ hunk 头）"
+        args.get("patch").is_none_or(Value::is_null),
+        "edit 不再支持 patch 写法（ADR-020）；请改用 edits: [{{oldText, newText}}]"
     );
-    Ok(hunks)
-}
-
-fn select_closest_candidate(
-    mut candidates: Vec<usize>,
-    expected_pos: Option<usize>,
-    display_path: &str,
-    hunk_no: usize,
-) -> Result<usize> {
-    if candidates.len() == 1 {
-        return Ok(candidates[0]);
-    }
-    if let Some(exp) = expected_pos {
-        candidates.sort_by_key(|c| c.abs_diff(exp));
-        if candidates[0].abs_diff(exp) < candidates[1].abs_diff(exp) {
-            return Ok(candidates[0]);
-        }
-    }
-    bail!(
-        "patch 第 {hunk_no} 个 hunk 在 {display_path} 中匹配到 {} 处，请提供行号或更多唯一上下文行",
-        candidates.len()
-    )
-}
-
-fn find_hunk_position(
-    lines: &[String],
-    old_lines: &[String],
-    min_start: usize,
-    expected_pos: Option<usize>,
-    display_path: &str,
-    hunk_no: usize,
-) -> Result<usize> {
-    ensure!(
-        min_start + old_lines.len() <= lines.len(),
-        "patch 第 {hunk_no} 个 hunk 超出 {display_path} 剩余行数"
-    );
-    let max_start = lines.len() - old_lines.len();
-
-    // Pass 1: exact line match
-    let exact: Vec<usize> = (min_start..=max_start)
-        .filter(|&pos| {
-            old_lines
-                .iter()
-                .enumerate()
-                .all(|(k, pat)| lines[pos + k] == *pat)
-        })
-        .collect();
-    if !exact.is_empty() {
-        return select_closest_candidate(exact, expected_pos, display_path, hunk_no);
-    }
-
-    // Pass 2: trailing-whitespace-tolerant match
-    let trim_end_matches: Vec<usize> = (min_start..=max_start)
-        .filter(|&pos| {
-            old_lines
-                .iter()
-                .enumerate()
-                .all(|(k, pat)| lines[pos + k].trim_end() == pat.trim_end())
-        })
-        .collect();
-    if !trim_end_matches.is_empty() {
-        return select_closest_candidate(trim_end_matches, expected_pos, display_path, hunk_no);
-    }
-
-    // Pass 3: indentation/whitespace-tolerant match (only when hunk has non-blank anchor lines)
-    if old_lines.iter().any(|l| !l.trim().is_empty()) {
-        let trimmed: Vec<usize> = (min_start..=max_start)
-            .filter(|&pos| {
-                old_lines
-                    .iter()
-                    .enumerate()
-                    .all(|(k, pat)| lines[pos + k].trim() == pat.trim())
+    let list = args["edits"].as_array().context("缺少 edits 数组")?;
+    ensure!(!list.is_empty(), "edits 不能为空");
+    list.iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let text = |key: &str| {
+                item[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .with_context(|| format!("edits[{index}] 缺少字符串 {key}"))
+            };
+            let old_text = text("oldText")?;
+            ensure!(!old_text.is_empty(), "edits[{index}].oldText 不能为空");
+            Ok(EditSpec {
+                old_text,
+                new_text: text("newText")?,
+                replace_all: item["replaceAll"].as_bool().unwrap_or(false),
             })
-            .collect();
-        if !trimmed.is_empty() {
-            return select_closest_candidate(trimmed, expected_pos, display_path, hunk_no);
-        }
-    }
-
-    bail!(
-        "patch 第 {hunk_no} 个 hunk 无法在 {display_path} 中匹配上下文；请先调用 read_file 检查最新文件内容"
-    )
-}
-
-fn apply_unified_patch(
-    display_path: &str,
-    original: &str,
-    raw_patch: &str,
-) -> Result<(String, usize)> {
-    let hunks = parse_unified_hunks(raw_patch)?;
-    let use_crlf = original.contains("\r\n");
-    let had_trailing_newline = original.ends_with('\n');
-    let mut eof_newline = had_trailing_newline;
-    let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
-    let mut min_start = 0usize;
-    let mut line_delta: isize = 0;
-
-    for (idx, hunk) in hunks.iter().enumerate() {
-        let hunk_no = idx + 1;
-        let expected_pos = hunk.old_start.map(|s| {
-            let base0 = s.saturating_sub(1) as isize;
-            (base0 + line_delta).clamp(0, lines.len() as isize) as usize
-        });
-
-        let pos = if hunk.old_lines.is_empty() {
-            match hunk.old_start {
-                Some(0) => min_start,
-                Some(s) => {
-                    ((s.saturating_sub(1) as isize + line_delta)
-                        .clamp(min_start as isize, lines.len() as isize))
-                        as usize
-                }
-                None => lines.len(),
-            }
-        } else {
-            find_hunk_position(
-                &lines,
-                &hunk.old_lines,
-                min_start,
-                expected_pos,
-                display_path,
-                hunk_no,
-            )?
-        };
-
-        let touches_eof = pos + hunk.old_lines.len() == lines.len();
-        if touches_eof {
-            let last_new_op = hunk
-                .ops
-                .iter()
-                .rev()
-                .find(|op| matches!(op, PatchOp::Context { .. } | PatchOp::Insert { .. }));
-            let deleted_eof_no_nl = hunk
-                .ops
-                .iter()
-                .any(|op| matches!(op, PatchOp::Delete { no_newline: true }));
-            match last_new_op {
-                Some(PatchOp::Insert {
-                    no_newline: true, ..
-                }) => {
-                    eof_newline = false;
-                }
-                Some(PatchOp::Insert {
-                    no_newline: false, ..
-                }) if original.is_empty() || (!had_trailing_newline && deleted_eof_no_nl) => {
-                    eof_newline = true;
-                }
-                _ => {}
-            }
-        }
-
-        let mut replacement = Vec::new();
-        let mut old_cursor = 0usize;
-        for op in &hunk.ops {
-            match op {
-                PatchOp::Context { .. } => {
-                    replacement.push(lines[pos + old_cursor].clone());
-                    old_cursor += 1;
-                }
-                PatchOp::Delete { .. } => {
-                    old_cursor += 1;
-                }
-                PatchOp::Insert { text, .. } => {
-                    replacement.push(text.clone());
-                }
-            }
-        }
-
-        let old_len = hunk.old_lines.len();
-        let new_len = replacement.len();
-        lines.splice(pos..pos + old_len, replacement);
-        line_delta += new_len as isize - old_len as isize;
-        min_start = pos + new_len;
-    }
-
-    let eol = if use_crlf { "\r\n" } else { "\n" };
-    let mut updated = lines.join(eol);
-    if !lines.is_empty() && eof_newline {
-        updated.push_str(eol);
-    }
-    ensure!(updated.len() <= MAX_FILE_BYTES, "编辑后的文件大于 4 MiB");
-    Ok((updated, hunks.len()))
-}
-
-fn adapt_line_endings(text: &str, use_crlf: bool) -> String {
-    let lf = text.replace("\r\n", "\n");
-    if use_crlf {
-        lf.replace('\n', "\r\n")
-    } else {
-        lf
-    }
-}
-
-fn find_eol_tolerant_ranges(haystack: &str, needle_lf: &str) -> Vec<(usize, usize)> {
-    // Map each byte of `haystack_lf` (with `\r\n` collapsed to `\n`) back to original byte offsets.
-    let bytes = haystack.as_bytes();
-    let mut lf = Vec::with_capacity(bytes.len());
-    let mut map_start = Vec::with_capacity(bytes.len() + 1);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            map_start.push(i);
-            lf.push(b'\n');
-            i += 2;
-        } else {
-            map_start.push(i);
-            lf.push(bytes[i]);
-            i += 1;
-        }
-    }
-    map_start.push(bytes.len());
-    let Ok(lf_str) = std::str::from_utf8(&lf) else {
-        return Vec::new();
-    };
-    lf_str
-        .match_indices(needle_lf)
-        .map(|(start, matched)| {
-            let end = start + matched.len();
-            (map_start[start], map_start[end])
         })
         .collect()
 }
 
-fn apply_edits(display_path: &str, original: &str, edits: &[EditSpec]) -> Result<(String, usize)> {
-    let use_crlf = original.contains("\r\n");
-    let mut working = original.to_owned();
-    let mut total_replacements = 0usize;
+/// Loose form of a text, used when an exact match fails: compatibility decomposition (NFKD,
+/// so it matches exactly what NFKC treats as equal), typographic quotes, dashes and spaces
+/// folded to ASCII, CRLF as LF and no trailing whitespace per line. `segments` keeps, for
+/// every original char that left output, (folded start, original start, original end), so a
+/// loose match replaces only the original bytes it covers.
+struct Folded {
+    text: String,
+    /// ACT: u32 offsets keep the map at 12 bytes a char; files are capped at 4 MiB.
+    segments: Vec<(u32, u32, u32)>,
+}
 
-    for edit in edits {
-        let replacement = adapt_line_endings(&edit.new_string, use_crlf);
-        let ranges: Vec<(usize, usize)> = {
-            let exact: Vec<(usize, usize)> = working
-                .match_indices(&edit.old_string)
-                .map(|(idx, s)| (idx, idx + s.len()))
-                .collect();
-            if !exact.is_empty() {
-                exact
-            } else {
-                let adapted_old = adapt_line_endings(&edit.old_string, use_crlf);
-                let adapted: Vec<(usize, usize)> = working
-                    .match_indices(&adapted_old)
-                    .map(|(idx, s)| (idx, idx + s.len()))
-                    .collect();
-                if !adapted.is_empty() {
-                    adapted
-                } else {
-                    let needle_lf = edit.old_string.replace("\r\n", "\n");
-                    find_eol_tolerant_ranges(&working, &needle_lf)
-                }
+fn fold(text: &str) -> Folded {
+    use unicode_normalization::UnicodeNormalization;
+    let mut folded = Folded {
+        text: String::with_capacity(text.len()),
+        segments: Vec::new(),
+    };
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line
+            .strip_suffix('\n')
+            .map_or(line, |l| l.strip_suffix('\r').unwrap_or(l));
+        let kept = body.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        for (index, c) in kept.char_indices() {
+            let start = offset + index;
+            folded.segments.push((
+                folded.text.len() as u32,
+                start as u32,
+                (start + c.len_utf8()) as u32,
+            ));
+            folded
+                .text
+                .extend(std::iter::once(c).nfkd().map(|d| match d {
+                    '‘' | '’' | '‚' | '‛' => '\'',
+                    '“' | '”' | '„' | '‟' => '"',
+                    '‐' | '‑' | '‒' | '–' | '—' | '―' | '−' => '-',
+                    '\u{a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => {
+                        ' '
+                    }
+                    other => other,
+                }));
+        }
+        if body.len() < line.len() {
+            folded.segments.push((
+                folded.text.len() as u32,
+                (offset + body.len()) as u32,
+                (offset + line.len()) as u32,
+            ));
+            folded.text.push('\n');
+        }
+        offset += line.len();
+    }
+    folded
+}
+
+impl Folded {
+    /// Original byte ranges of the occurrences of `key` that begin and end on whole original
+    /// chars; a match covering only part of a ligature or an expanded char is ignored.
+    fn find(&self, key: &str) -> Vec<(usize, usize)> {
+        let segment = |at: usize| self.segments.binary_search_by_key(&(at as u32), |s| s.0);
+        self.text
+            .match_indices(key)
+            .filter_map(|(start, _)| {
+                let end = start + key.len();
+                let first = segment(start).ok()?;
+                let last = match segment(end) {
+                    Ok(next) => next.checked_sub(1)?,
+                    Err(count) if end == self.text.len() => count.checked_sub(1)?,
+                    Err(_) => return None,
+                };
+                Some((
+                    self.segments[first].1 as usize,
+                    self.segments[last].2 as usize,
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Applies every edit against the original text and returns the result and the number of
+/// replaced ranges. Each `oldText` is matched exactly when it can be (as written, then with
+/// the file's line ending) and loosely otherwise; either way only the matched bytes change,
+/// so untouched text, the BOM and existing line endings stay as they were. Inserted text
+/// takes the line ending of the file's first line.
+fn apply_edits(display_path: &str, original: &str, edits: &[EditSpec]) -> Result<(String, usize)> {
+    let (bom, body) = match original.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", original),
+    };
+    let crlf = body
+        .split_once('\n')
+        .is_some_and(|(first, _)| first.ends_with('\r'));
+    let eol = |text: &str| {
+        let lf = text.replace("\r\n", "\n");
+        if crlf { lf.replace('\n', "\r\n") } else { lf }
+    };
+    let mut folded: Option<Folded> = None;
+    let mut ranges = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let exact = [edit.old_text.clone(), eol(&edit.old_text)]
+            .into_iter()
+            .find(|key| body.contains(key.as_str()));
+        let found: Vec<(usize, usize)> = match exact {
+            Some(key) => body
+                .match_indices(key.as_str())
+                .map(|(start, text)| (start, start + text.len()))
+                .collect(),
+            None => {
+                let key = fold(&edit.old_text).text;
+                ensure!(
+                    !key.is_empty(),
+                    "edits[{index}].oldText 只含空白，无法在 {display_path} 中定位"
+                );
+                folded.get_or_insert_with(|| fold(body)).find(&key)
             }
         };
-
-        if ranges.is_empty() {
+        if found.is_empty() {
             bail!(
-                "在 {display_path} 中未找到匹配的 old_string；请先调用 read_file 检查最新文件内容"
+                "在 {display_path} 中找不到 edits[{index}].oldText；请先用 read 查看文件当前内容"
             );
         }
-        if ranges.len() > 1 && !edit.replace_all {
-            let lines: Vec<String> = ranges
+        if found.len() > 1 && !edit.replace_all {
+            let lines: Vec<String> = found
                 .iter()
-                .map(|(start, _)| {
-                    let line = 1 + working[..*start].bytes().filter(|&b| b == b'\n').count();
-                    line.to_string()
-                })
+                .map(|(start, _)| (1 + body[..*start].matches('\n').count()).to_string())
                 .collect();
             bail!(
-                "old_string 在 {display_path} 中匹配到 {} 处（第 {} 行）；请提供更多上下文行使其唯一，或设置 replace_all: true",
-                ranges.len(),
+                "edits[{index}].oldText 在 {display_path} 中出现 {} 处（第 {} 行）；请补充上下文使其唯一，或设置 replaceAll: true",
+                found.len(),
                 lines.join(", ")
             );
         }
-
-        let mut updated = String::with_capacity(working.len() + replacement.len());
-        let mut cursor = 0usize;
-        for (start, end) in &ranges {
-            updated.push_str(&working[cursor..*start]);
-            updated.push_str(&replacement);
-            cursor = *end;
-        }
-        updated.push_str(&working[cursor..]);
-        total_replacements += ranges.len();
-        working = updated;
+        ranges.extend(found.into_iter().map(|(start, end)| (start, end, index)));
     }
-
-    ensure!(working.len() <= MAX_FILE_BYTES, "编辑后的文件大于 4 MiB");
-    Ok((working, total_replacements))
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        ensure!(
+            pair[0].1 <= pair[1].0,
+            "edits[{}] 与 edits[{}] 在 {display_path} 中重叠；请合并，或改为互不相交的片段",
+            pair[0].2,
+            pair[1].2
+        );
+    }
+    let mut updated = String::with_capacity(original.len());
+    updated.push_str(bom);
+    let mut cursor = 0;
+    for &(start, end, index) in &ranges {
+        updated.push_str(&body[cursor..start]);
+        updated.push_str(&eol(&edits[index].new_text));
+        cursor = end;
+    }
+    updated.push_str(&body[cursor..]);
+    ensure!(updated != original, "edits 没有改变 {display_path} 的内容");
+    ensure!(updated.len() <= MAX_FILE_BYTES, "编辑后的文件大于 4 MiB");
+    Ok((updated, ranges.len()))
 }
 
 pub fn preview_file_mutation_full(
@@ -848,6 +642,8 @@ pub fn preview_file_mutation_full(
     args: &Value,
     scopes: &[String],
 ) -> Result<FileMutationPreview> {
+    let (name, args) = canonical_call(name, args);
+    let args = &args;
     let relative = args["path"].as_str().context("缺少 path")?;
     if name == "computer_save_as" {
         ensure!(
@@ -903,7 +699,7 @@ pub fn preview_file_mutation_full(
     };
 
     match name {
-        "write_file" | "computer_save_as" => {
+        "write" | "computer_save_as" => {
             let field = if name == "computer_save_as" {
                 "expected_text"
             } else {
@@ -925,19 +721,13 @@ pub fn preview_file_mutation_full(
                 diff,
             })
         }
-        "edit_file" => {
+        "edit" => {
             ensure!(
                 before.is_some(),
-                "目标文件不存在，无法 edit_file：{display_path}"
+                "目标文件不存在，无法 edit：{display_path}"
             );
-            let (updated, replacements) =
-                if let Some(patch) = args.get("patch").filter(|v| !v.is_null()) {
-                    let patch_str = patch.as_str().context("patch 必须是字符串")?;
-                    apply_unified_patch(&display_path, before_str, patch_str)?
-                } else {
-                    let edits = parse_edit_specs(args)?;
-                    apply_edits(&display_path, before_str, &edits)?
-                };
+            let edits = parse_edit_specs(args)?;
+            let (updated, replacements) = apply_edits(&display_path, before_str, &edits)?;
             let diff = bounded_diff(&display_path, before_str, &updated);
             Ok(FileMutationPreview {
                 target,
@@ -971,7 +761,7 @@ pub fn preview_file_mutation(
     ))
 }
 
-/// Computes a bounded unified diff preview for `write_file` or `edit_file`.
+/// Computes a bounded unified diff preview for `write` or `edit`.
 pub fn preview_file_diff(
     root: &Path,
     name: &str,
@@ -1245,7 +1035,7 @@ fn search_file_text(path: &Path) -> Result<Option<String>> {
     std::fs::File::open(path)?
         .take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FILE_BYTES {
+    if bytes.len() > MAX_FILE_BYTES || bytes.contains(&0) {
         return Ok(None);
     }
     Ok(String::from_utf8(bytes).ok())
@@ -1257,6 +1047,8 @@ fn collect_project_files(
     include_ignored: bool,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Vec<(PathBuf, String, String)>> {
+    let start_relative = project_relative(root, start_relative)?;
+    let start_relative = start_relative.as_str();
     let dir = if start_relative == "." || start_relative.is_empty() {
         root.canonicalize()?
     } else {
@@ -1449,11 +1241,11 @@ async fn run_git_readonly(
 
 async fn execute_git_status(root: &Path, args: &Value) -> Result<Value> {
     let root_canon = root.canonicalize().context("工作目录不存在")?;
-    if let Some(rel) = args.get("path").and_then(Value::as_str)
-        && rel != "."
-        && !rel.is_empty()
-    {
-        let _ = resolve(root, rel, false, &[])?;
+    if let Some(rel) = args.get("path").and_then(Value::as_str) {
+        let rel = project_relative(root, rel)?;
+        if rel != "." && !rel.is_empty() {
+            let _ = resolve(root, &rel, false, &[])?;
+        }
     }
 
     let executable = std::env::var_os("PATH")
@@ -1557,52 +1349,51 @@ pub fn definitions(task: &Task) -> Vec<Value> {
     }
     let mut tools = vec![
         definition(
-            "list_files",
-            "List up to 200 entries in a project directory. Respects .gitignore by default unless include_ignored is true.",
+            "read",
+            "Read a project text file. path may be project-relative or an absolute path inside the project. Returns up to 2000 lines or 50 KB as `N: text` lines; when cut short, continue with the suggested offset. Files over 4 MiB, credential files (.env, .env.*, *.pem, *.key, .ssh/, .aws/) and .git/ are refused; non-UTF-8 bytes are decoded lossily.",
             json!({
                 "path": { "type": "string" },
-                "include_ignored": { "type": "boolean" }
+                "offset": { "type": "integer", "minimum": 1, "description": "1-based first line" },
+                "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines" }
             }),
             &["path"],
         ),
         definition(
-            "glob_files",
-            "Recursively discover project files matching a glob pattern (e.g. '**/*.rs', '*auth*', 'src/**/*.ts'). Respects .gitignore by default unless include_ignored is true.",
+            "ls",
+            "List a project directory alphabetically; directory names end with '/'. Does not apply .gitignore; credential files are not listed. Default limit 500.",
+            json!({
+                "path": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1 }
+            }),
+            &[],
+        ),
+        definition(
+            "glob",
+            "Find project files matching a glob pattern such as '**/*.rs' or 'src/**/*.ts'. A pattern without '/' matches file names at any depth. Newest first. Respects .gitignore unless includeIgnored is true; .git, node_modules and target are always skipped.",
             json!({
                 "pattern": { "type": "string" },
                 "path": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
-                "include_ignored": { "type": "boolean" }
+                "includeIgnored": { "type": "boolean" }
             }),
             &["pattern"],
         ),
         definition(
-            "read_file",
-            "Read a UTF-8 project file up to 4 MiB with optional 1-based inclusive start_line and end_line. Returns line-numbered content.",
+            "grep",
+            "Search project text files with Rust regex syntax (no look-around or backreferences); set literal to search plain text. Prints `path:line: text`, context lines in the same format. Respects .gitignore and skips binary files and files over 4 MiB.",
             json!({
-                "path": { "type": "string" },
-                "start_line": { "type": "integer", "minimum": 1 },
-                "end_line": { "type": "integer", "minimum": 1 }
+                "pattern": { "type": "string" },
+                "path": { "type": "string", "description": "Directory or file to search" },
+                "include": { "type": "string", "description": "Glob filter such as '*.rs'" },
+                "ignoreCase": { "type": "boolean" },
+                "literal": { "type": "boolean" },
+                "context": { "type": "integer", "minimum": 0, "maximum": 10 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
             }),
-            &["path"],
+            &["pattern"],
         ),
         definition(
-            "search_files",
-            "Search UTF-8 project files using regex (default, with literal fallback) or literal text, optional file_pattern glob, case_insensitive flag, and surrounding context_lines. Respects .gitignore by default unless include_ignored is true.",
-            json!({
-                "query": { "type": "string" },
-                "path": { "type": "string" },
-                "is_regex": { "type": "boolean" },
-                "case_insensitive": { "type": "boolean" },
-                "file_pattern": { "type": "string" },
-                "context_lines": { "type": "integer", "minimum": 0, "maximum": 10 },
-                "max_results": { "type": "integer", "minimum": 1, "maximum": 100 },
-                "include_ignored": { "type": "boolean" }
-            }),
-            &["query"],
-        ),
-        definition(
-            "git_status",
+            "gitStatus",
             "Inspect read-only Git repository status: current branch, clean flag, staged/modified/untracked file lists, and diff --stat summary.",
             json!({
                 "path": { "type": "string" }
@@ -1610,10 +1401,11 @@ pub fn definitions(task: &Task) -> Vec<Value> {
             &[],
         ),
         definition(
-            "todo_write",
-            "Create or update the structured task checklist for the current run. Replaces the checklist with the provided todos array.",
+            "todoPlan",
+            "Create or update the task plan for long or multi-step work. Send the full list every time; it replaces the previous plan. Keep one item inProgress while working and mark finished items completed.",
             json!({
-                "todos": {
+                "title": { "type": "string", "maxLength": 60 },
+                "items": {
                     "type": "array",
                     "items": {
                         "type": "object",
@@ -1622,52 +1414,43 @@ pub fn definitions(task: &Task) -> Vec<Value> {
                             "content": { "type": "string" },
                             "status": {
                                 "type": "string",
-                                "enum": ["pending", "in_progress", "completed"]
+                                "enum": ["pending", "inProgress", "completed", "cancelled"]
                             }
                         },
-                        "required": ["id", "content", "status"],
+                        "required": ["content", "status"],
                         "additionalProperties": false
                     }
                 }
             }),
-            &["todos"],
-        ),
-        definition(
-            "todo_read",
-            "Read the current structured task checklist for this run.",
-            json!({}),
-            &[],
+            &["items"],
         ),
     ];
     if !task.spec.write_scopes.is_empty() {
         tools.push(definition(
-            "edit_file",
-            "Surgically edit an existing UTF-8 file within assigned write scopes. Provide (path, old_string, new_string, optional replace_all), batch (path, edits: [{old_string, new_string, replace_all}]), or unified diff hunks (path, patch: '@@ -a,b +c,d @@ ...'). Preserves CRLF/LF line endings and returns a unified diff.",
+            "edit",
+            "Replace text in an existing project file within the assigned write scopes. Every edits[].oldText is matched against the original file and must be unique unless replaceAll is true; edits must not overlap. Falls back to a loose match (Unicode NFKC, trailing whitespace ignored) when no exact match exists. Keeps BOM and CRLF line endings and returns a unified diff.",
             json!({
                 "path": { "type": "string" },
-                "old_string": { "type": "string" },
-                "new_string": { "type": "string" },
-                "replace_all": { "type": "boolean" },
                 "edits": {
                     "type": "array",
+                    "minItems": 1,
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old_string": { "type": "string" },
-                            "new_string": { "type": "string" },
-                            "replace_all": { "type": "boolean" }
+                            "oldText": { "type": "string" },
+                            "newText": { "type": "string" },
+                            "replaceAll": { "type": "boolean" }
                         },
-                        "required": ["old_string", "new_string"],
+                        "required": ["oldText", "newText"],
                         "additionalProperties": false
                     }
-                },
-                "patch": { "type": "string" }
+                }
             }),
-            &["path"],
+            &["path", "edits"],
         ));
         tools.push(definition(
-            "write_file",
-            "Create or replace a UTF-8 file strictly within assigned write scopes. Returns bytes written and a unified diff.",
+            "write",
+            "Create or replace a project file within the assigned write scopes; parent directories are created. Returns bytes written and a unified diff.",
             json!({
                 "path": { "type": "string" },
                 "content": { "type": "string" }
@@ -1676,21 +1459,356 @@ pub fn definitions(task: &Task) -> Vec<Value> {
         ));
     }
     if task.spec.allow_commands {
+        let description = format!(
+            "Run a command with {} in the project directory. stdout and stderr are merged; the last 2000 lines or 50 KB are returned and the full output is saved to a temporary file when cut short. Without timeout the command stops after 120 seconds without output or 600 seconds in total; timeout (seconds, at most 600) sets a hard limit. Environment variables whose names contain KEY, TOKEN or SECRET are not passed.",
+            shell_name()
+        );
         tools.push(definition(
-            "run_command",
-            if cfg!(windows) {
-                "Run a PowerShell command in the project directory. Default timeout is 30s (1-600s)."
-            } else {
-                "Run a POSIX sh command in the project directory. Default timeout is 30s (1-600s)."
-            },
+            "bash",
+            &description,
             json!({
                 "command": { "type": "string" },
-                "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 600 }
+                "timeout": { "type": "integer", "minimum": 1, "maximum": 600 }
             }),
             &["command"],
         ));
     }
     tools
+}
+
+/// The shell `bash` runs with on this machine (D5).
+pub fn shell_name() -> &'static str {
+    crate::command_execution::shell_name()
+}
+
+/// Maps a call recorded under a legacy tool name (ADR-020) to the current name and arguments,
+/// so resumed approvals and old sessions keep working for one release.
+pub fn canonical_call<'a>(name: &'a str, args: &Value) -> (&'a str, Value) {
+    fn rename(map: &mut serde_json::Map<String, Value>, old: &str, new: &str) {
+        if let Some(value) = map.remove(old) {
+            map.insert(new.into(), value);
+        }
+    }
+    let canonical = crate::tool_results::canonical_tool_name(name);
+    let mut map = args.as_object().cloned().unwrap_or_default();
+    let map = &mut map;
+    match name {
+        "read_file" => {
+            rename(map, "start_line", "offset");
+            if let Some(end) = map.remove("end_line").and_then(|v| v.as_u64()) {
+                let start = map.get("offset").and_then(Value::as_u64).unwrap_or(1);
+                map.insert("limit".into(), json!((end + 1).saturating_sub(start)));
+            }
+        }
+        "edit_file" => {
+            let item = |edit: &Value| {
+                json!({
+                    "oldText": edit["old_string"],
+                    "newText": edit["new_string"],
+                    "replaceAll": edit["replace_all"].as_bool().unwrap_or(false)
+                })
+            };
+            let edits = match map.get("edits").and_then(Value::as_array) {
+                Some(list) => list.iter().map(item).collect(),
+                None if map.contains_key("old_string") => {
+                    vec![item(&Value::Object(map.clone()))]
+                }
+                None => vec![],
+            };
+            for key in ["old_string", "new_string", "replace_all"] {
+                map.remove(key);
+            }
+            if !edits.is_empty() {
+                map.insert("edits".into(), Value::Array(edits));
+            }
+        }
+        "list_files" => {
+            map.remove("include_ignored");
+        }
+        "glob_files" => rename(map, "include_ignored", "includeIgnored"),
+        "search_files" => {
+            rename(map, "query", "pattern");
+            rename(map, "case_insensitive", "ignoreCase");
+            rename(map, "file_pattern", "include");
+            rename(map, "context_lines", "context");
+            rename(map, "max_results", "limit");
+            map.remove("include_ignored");
+            if let Some(regex) = map.remove("is_regex").and_then(|v| v.as_bool()) {
+                map.insert("literal".into(), json!(!regex));
+            }
+        }
+        "run_command" => {
+            rename(map, "timeout_seconds", "timeout");
+            // The legacy default was a 30 second hard limit.
+            map.entry("timeout").or_insert(json!(30));
+        }
+        "todo_write" => rename(map, "todos", "items"),
+        _ => return (canonical, args.clone()),
+    }
+    (canonical, Value::Object(std::mem::take(map)))
+}
+
+fn optional_count(args: &Value, key: &str) -> Result<Option<usize>> {
+    match args.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(value) => {
+            let count = value
+                .as_u64()
+                .filter(|n| *n >= 1)
+                .with_context(|| format!("{key} 必须是正整数"))?;
+            Ok(Some(usize::try_from(count).unwrap_or(usize::MAX)))
+        }
+    }
+}
+
+fn is_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+fn clip_line(line: &str, max_bytes: usize) -> &str {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    let mut cut = max_bytes;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &line[..cut]
+}
+
+/// One `read` page: numbered lines from `offset`, at most `limit` lines, 2000 lines or 50 KB.
+fn read_page(text: &str, offset: Option<usize>, limit: Option<usize>) -> Result<Value> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let start = offset.unwrap_or(1);
+    if total == 0 {
+        ensure!(start == 1, "offset {start} 超出文件末尾（文件为空）");
+        return Ok(json!({ "content": "", "total_lines": 0 }));
+    }
+    ensure!(
+        start <= total,
+        "offset {start} 超出文件末尾（共 {total} 行）"
+    );
+    let end = limit.map_or(total, |n| (start - 1).saturating_add(n).min(total));
+    let mut content = String::new();
+    let mut last = start - 1;
+    let mut by_bytes = false;
+    for (index, line) in lines[start - 1..end]
+        .iter()
+        .enumerate()
+        .take(PAGE_MAX_LINES)
+    {
+        let number = start + index;
+        let entry = format!("{number}: {line}\n");
+        if content.len() + entry.len() > PAGE_MAX_BYTES {
+            by_bytes = true;
+            if content.is_empty() {
+                content = format!(
+                    "{number}: {}\n[第 {number} 行超过 50 KB，只显示开头；完整内容请用 bash 截取]\n",
+                    clip_line(line, PAGE_MAX_BYTES)
+                );
+                last = number;
+            }
+            break;
+        }
+        content.push_str(&entry);
+        last = number;
+    }
+    if last < total {
+        let cap = if by_bytes {
+            "（50 KB 上限）"
+        } else if last + 1 - start >= PAGE_MAX_LINES {
+            "（2000 行上限）"
+        } else {
+            ""
+        };
+        content.push_str(&format!(
+            "\n[显示第 {start}-{last} 行，共 {total} 行{cap}。用 offset={} 继续读取]",
+            last + 1
+        ));
+    }
+    Ok(json!({ "content": content, "total_lines": total }))
+}
+
+fn list_directory(root: &Path, args: &Value) -> Result<Value> {
+    let raw = args["path"].as_str().unwrap_or(".");
+    let relative = project_relative(root, raw)?;
+    let limit = optional_count(args, "limit")?.unwrap_or(LS_DEFAULT_LIMIT);
+    let (dir, prefix) = if relative == "." || relative.is_empty() {
+        (root.canonicalize()?, String::new())
+    } else {
+        (
+            resolve(root, &relative, false, &[])?,
+            relative.replace('\\', "/").trim_matches('/').to_owned(),
+        )
+    };
+    ensure!(dir.is_dir(), "{raw} 不是目录");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || forbidden(&rel) {
+            continue;
+        }
+        names.push(if kind.is_dir() {
+            format!("{name}/")
+        } else {
+            name
+        });
+    }
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    let total = names.len();
+    names.truncate(limit);
+    let mut content = if names.is_empty() {
+        "(空目录)".to_owned()
+    } else {
+        names.join("\n")
+    };
+    if total > limit {
+        content.push_str(&format!(
+            "\n\n[共 {total} 项，只列出前 {limit} 项。用更大的 limit 查看更多]"
+        ));
+    }
+    Ok(json!({ "content": content, "truncated": total > limit }))
+}
+
+fn glob_files(root: &Path, args: &Value) -> Result<Value> {
+    let pattern = args["pattern"].as_str().context("缺少 pattern")?;
+    let sub = project_relative(root, args["path"].as_str().unwrap_or("."))?;
+    let include_ignored = args["includeIgnored"].as_bool().unwrap_or(false);
+    let limit = optional_count(args, "limit")?.unwrap_or(200).min(500);
+    let rx = glob_to_regex(pattern)?;
+    let base = format!("{}/", sub.replace('\\', "/").trim_matches('/'));
+    let mut matched: Vec<(std::time::SystemTime, String)> =
+        collect_project_files(root, &sub, include_ignored, None)?
+            .into_iter()
+            .filter(|(_, rel, name)| {
+                matches_glob(&rx, pattern, rel, name)
+                    || rel
+                        .strip_prefix(&base)
+                        .is_some_and(|inner| rx.is_match(inner))
+            })
+            .map(|(path, rel, _)| {
+                let modified = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (modified, rel)
+            })
+            .collect();
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total = matched.len();
+    let mut content = if total == 0 {
+        "(没有匹配的文件)".to_owned()
+    } else {
+        matched
+            .iter()
+            .take(limit)
+            .map(|(_, rel)| rel.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if total > limit {
+        content.push_str(&format!(
+            "\n\n[共 {total} 个文件，只列出最新的 {limit} 个。缩小模式或用更大的 limit]"
+        ));
+    }
+    Ok(json!({ "content": content, "truncated": total > limit }))
+}
+
+fn grep_files(root: &Path, args: &Value) -> Result<Value> {
+    let pattern = args["pattern"].as_str().context("缺少 pattern")?;
+    ensure!(
+        !pattern.is_empty() && pattern.len() <= 4096,
+        "pattern 为空或过长"
+    );
+    let sub = project_relative(root, args["path"].as_str().unwrap_or("."))?;
+    let context = args["context"].as_u64().unwrap_or(0);
+    ensure!(context <= 10, "context 必须在 0–10 之间");
+    let context = context as usize;
+    let limit = optional_count(args, "limit")?.unwrap_or(100).min(100);
+    let source = if args["literal"].as_bool().unwrap_or(false) {
+        regex::escape(pattern)
+    } else {
+        pattern.to_owned()
+    };
+    let matcher = RegexBuilder::new(&source)
+        .case_insensitive(args["ignoreCase"].as_bool().unwrap_or(false))
+        .build()
+        .context("无效的正则表达式（Rust regex 语法，不支持环视与反向引用）；按字面量搜索请设 literal: true")?;
+    let include = match args["include"].as_str().filter(|s| !s.is_empty()) {
+        Some(glob) => Some((glob, glob_to_regex(glob)?)),
+        None => None,
+    };
+    let single = (sub != "." && !sub.is_empty())
+        .then(|| resolve(root, &sub, false, &[]))
+        .transpose()?
+        .filter(|path| path.is_file());
+    let files = match single {
+        Some(path) => {
+            let rel = sub.replace('\\', "/");
+            let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
+            vec![(path, rel, name)]
+        }
+        None => collect_project_files(root, &sub, false, None)?,
+    };
+    let mut content = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    'files: for (path, rel, name) in files {
+        if let Some((glob, rx)) = &include
+            && !matches_glob(rx, glob, &rel, &name)
+        {
+            continue;
+        }
+        let Ok(Some(text)) = search_file_text(&path) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let mut printed = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            if !matcher.is_match(line) {
+                continue;
+            }
+            if count == limit {
+                truncated = true;
+                break 'files;
+            }
+            count += 1;
+            let to = (index + context + 1).min(lines.len());
+            for (number, text) in lines
+                .iter()
+                .enumerate()
+                .take(to)
+                .skip(index.saturating_sub(context).max(printed))
+            {
+                content.push_str(&format!("{rel}:{}: {}\n", number + 1, clip_line(text, 500)));
+            }
+            printed = printed.max(to);
+            if content.len() > PAGE_MAX_BYTES {
+                truncated = true;
+                break 'files;
+            }
+        }
+    }
+    if count == 0 {
+        content.push_str("(没有匹配)");
+    } else if truncated {
+        content.push_str(&format!(
+            "\n[已显示 {count} 处匹配并截断。缩小 path 或 include，或改用更精确的 pattern]"
+        ));
+    }
+    Ok(json!({ "content": content, "matches": count, "truncated": truncated }))
 }
 
 pub async fn execute(task: &Task, name: &str, args: &Value) -> Result<Value> {
@@ -1701,257 +1819,56 @@ pub(crate) async fn execute_builtin(task: &Task, name: &str, args: &Value) -> Re
     ensure!(task.spec.tools, "当前任务未启用项目工具");
     let root = Path::new(&task.workspace);
     crate::workspace_identity::verify_directory_policy(root)?;
+    let (name, args) = canonical_call(name, args);
+    let args = &args;
 
     match name {
-        "list_files" => {
-            let relative = args["path"].as_str().unwrap_or(".");
-            let include_ignored = args["include_ignored"].as_bool().unwrap_or(false);
-            let root_canonical = root.canonicalize()?;
-            let (dir, prefix) = if relative == "." || relative.is_empty() {
-                (root_canonical.clone(), String::new())
-            } else {
-                let resolved = resolve(root, relative, false, &[])?;
-                let norm = relative.replace('\\', "/").trim_matches('/').to_owned();
-                (resolved, norm)
-            };
-            let gitignore = if include_ignored {
-                GitignoreMatcher::default()
-            } else {
-                GitignoreMatcher::for_directory(&root_canonical, &prefix)
-            };
-            let mut raw_entries: Vec<_> =
-                std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
-            raw_entries.sort_by_key(|e| e.file_name());
-            let mut entries_out = Vec::new();
-            for entry in raw_entries {
-                if entries_out.len() >= 200 {
-                    break;
-                }
-                let entry_name = entry.file_name().to_string_lossy().into_owned();
-                if skipped_dir(&entry_name) || forbidden(&entry_name) {
-                    continue;
-                }
-                let ft = entry.file_type()?;
-                if ft.is_symlink() {
-                    continue;
-                }
-                let rel = if prefix.is_empty() {
-                    entry_name.clone()
-                } else {
-                    format!("{prefix}/{entry_name}")
-                };
-                if forbidden(&rel) {
-                    continue;
-                }
-                let is_dir = ft.is_dir();
-                if !include_ignored && gitignore.is_ignored(&rel, is_dir) {
-                    continue;
-                }
-                entries_out.push(json!({
-                    "name": entry_name,
-                    "directory": is_dir
-                }));
-            }
-            Ok(json!({ "files": entries_out, "limit": 200 }))
-        }
-        "glob_files" => {
-            let pattern = args["pattern"].as_str().context("缺少 pattern")?;
-            let sub_path = args["path"].as_str().unwrap_or(".");
-            let include_ignored = args["include_ignored"].as_bool().unwrap_or(false);
-            let limit = args["limit"].as_u64().unwrap_or(200).clamp(1, 500) as usize;
-            let rx = glob_to_regex(pattern)?;
-            let all_files = collect_project_files(root, sub_path, include_ignored, None)?;
-            let mut matched: Vec<String> = all_files
-                .into_iter()
-                .filter(|(_, rel, file_name)| matches_glob(&rx, pattern, rel, file_name))
-                .map(|(_, rel, _)| rel)
-                .collect();
-            matched.sort();
-            let total = matched.len();
-            let truncated = total > limit;
-            matched.truncate(limit);
-            Ok(json!({
-                "files": matched,
-                "count": matched.len(),
-                "total_matched": total,
-                "truncated": truncated
-            }))
-        }
-        "read_file" => {
+        "ls" => list_directory(root, args),
+        "glob" => glob_files(root, args),
+        "grep" => grep_files(root, args),
+        "read" => {
             let rel = args["path"].as_str().context("缺少 path")?;
             let path = resolve(root, rel, false, &[])?;
-            let bytes = read_safe_file(&path)?.context("文件不存在")?;
-            let full_content = String::from_utf8(bytes).context("文件不是有效 UTF-8")?;
-            let all_lines: Vec<&str> = full_content.split_inclusive('\n').collect();
-            let total_lines = all_lines.len();
-
-            let explicit_range = args.get("start_line").is_some() || args.get("end_line").is_some();
-            let start_line = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
-            let default_end = if explicit_range {
-                total_lines.max(1)
-            } else {
-                total_lines.clamp(1, DEFAULT_READ_MAX_LINES)
-            };
-            let end_line = args["end_line"]
-                .as_u64()
-                .map(|v| v.max(1) as usize)
-                .unwrap_or(default_end);
-            ensure!(start_line <= end_line, "start_line 不能大于 end_line");
-
-            if total_lines == 0 {
-                return Ok(json!({
-                    "content": "",
-                    "numbered_content": "",
-                    "total_lines": 0,
-                    "shown_range": [0, 0],
-                    "truncated": false
-                }));
-            }
-
-            let clamped_start = start_line.min(total_lines);
-            let clamped_end = end_line.min(total_lines);
-            let slice = if start_line > total_lines {
-                &[][..]
-            } else {
-                &all_lines[clamped_start - 1..clamped_end]
-            };
-            let content: String = slice.concat();
-            let mut numbered = String::with_capacity(content.len() + slice.len() * 8);
-            for (idx, line) in slice.iter().enumerate() {
-                let line_no = clamped_start + idx;
-                let clean = line.trim_end_matches(['\r', '\n']);
-                numbered.push_str(&format!("{line_no}: {clean}\n"));
-            }
-            let truncated = clamped_start > 1 || clamped_end < total_lines;
-            Ok(json!({
-                "content": content,
-                "numbered_content": numbered,
-                "total_lines": total_lines,
-                "shown_range": if slice.is_empty() { [0, 0] } else { [clamped_start, clamped_end] },
-                "truncated": truncated
-            }))
-        }
-        "search_files" => {
-            let query = args["query"].as_str().context("缺少 query")?;
+            let bytes = read_file_bytes(&path)?.context("文件不存在")?;
             ensure!(
-                !query.is_empty() && query.len() <= 4096,
-                "搜索内容为空或过长"
+                !is_image(&bytes),
+                "{rel} 是图片文件；图片读取随图片通道接入（Sprint 07 S7-T6），当前只能读取文本"
             );
-            let sub_path = args["path"].as_str().unwrap_or(".");
-            let is_regex = args["is_regex"].as_bool().unwrap_or(true);
-            let case_insensitive = args["case_insensitive"].as_bool().unwrap_or(false);
-            let context_lines = args["context_lines"].as_u64().unwrap_or(1).min(10) as usize;
-            let max_results = args["max_results"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-            let file_glob = match args.get("file_pattern").and_then(Value::as_str) {
-                Some(pat) if !pat.is_empty() => Some((pat, glob_to_regex(pat)?)),
-                _ => None,
+            let (text, lossy) = match String::from_utf8(bytes) {
+                Ok(text) => (text, false),
+                Err(error) => (String::from_utf8_lossy(error.as_bytes()).into_owned(), true),
             };
-
-            let matcher = {
-                let try_pattern = if is_regex {
-                    RegexBuilder::new(query)
-                        .case_insensitive(case_insensitive)
-                        .build()
-                } else {
-                    RegexBuilder::new(&regex::escape(query))
-                        .case_insensitive(case_insensitive)
-                        .build()
-                };
-                match try_pattern {
-                    Ok(rx) => rx,
-                    Err(_) => RegexBuilder::new(&regex::escape(query))
-                        .case_insensitive(case_insensitive)
-                        .build()
-                        .context("无法构建搜索模式")?,
-                }
-            };
-
-            let include_ignored = args["include_ignored"].as_bool().unwrap_or(false);
-            let files = collect_project_files(root, sub_path, include_ignored, None)?;
-            let mut matches = Vec::new();
-            let mut truncated = false;
-
-            for (canon_path, rel_path, file_name) in files {
-                if let Some((raw_pat, ref rx)) = file_glob
-                    && !matches_glob(rx, raw_pat, &rel_path, &file_name)
-                {
-                    continue;
-                }
-                let Ok(Some(content)) = search_file_text(&canon_path) else {
-                    continue;
-                };
-                let lines: Vec<&str> = content.lines().collect();
-                for (idx, line) in lines.iter().enumerate() {
-                    if matcher.is_match(line) {
-                        if matches.len() >= max_results {
-                            truncated = true;
-                            break;
-                        }
-                        let ctx_start = idx.saturating_sub(context_lines);
-                        let ctx_end = (idx + 1 + context_lines).min(lines.len());
-                        let context: Vec<String> = (ctx_start..ctx_end)
-                            .map(|i| {
-                                let snippet: String = lines[i].chars().take(300).collect();
-                                format!("{}: {}", i + 1, snippet)
-                            })
-                            .collect();
-                        matches.push(json!({
-                            "path": rel_path,
-                            "line": idx + 1,
-                            "text": line.chars().take(400).collect::<String>(),
-                            "context": context
-                        }));
-                    }
-                }
-                if truncated {
-                    break;
-                }
+            let mut page = read_page(
+                &text,
+                optional_count(args, "offset")?,
+                optional_count(args, "limit")?,
+            )?;
+            if lossy {
+                page["note"] = json!("文件不是有效 UTF-8，已有损解码，无法解码的字节显示为 U+FFFD");
             }
-
-            Ok(json!({
-                "matches": matches,
-                "truncated": truncated,
-                "limit": max_results
-            }))
+            Ok(page)
         }
-        "git_status" => execute_git_status(root, args).await,
-        "todo_write" => {
-            let items = parse_todo_items(args)?;
-            {
-                let mut guard = todo_store().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(task.run_id.clone(), items.clone());
-            }
-            Ok(todo_response(&task.run_id, &items))
+        "gitStatus" => execute_git_status(root, args).await,
+        "todoPlan" => {
+            let (title, items) = parse_todo_plan(args)?;
+            set_session_todos(&task.run_id, items.clone());
+            Ok(todo_response(title.as_deref(), &items))
         }
-        "todo_read" => {
-            let items = todos_for_task(task);
-            Ok(todo_response(&task.run_id, &items))
-        }
-        "write_file" => {
+        "write" | "edit" => {
             ensure!(!task.spec.write_scopes.is_empty(), "当前任务无文件写入权限");
-            let preview =
-                preview_file_mutation_full(root, "write_file", args, &task.spec.write_scopes)?;
+            let preview = preview_file_mutation_full(root, name, args, &task.spec.write_scopes)?;
             atomic_replace(&preview.target, &preview.after)?;
-            Ok(json!({
+            let mut out = json!({
                 "path": preview.display_path,
-                "written": args["path"].as_str().unwrap_or(&preview.display_path),
                 "bytes": preview.after.len(),
                 "diff": preview.diff
-            }))
+            });
+            if name == "edit" {
+                out["replacements"] = json!(preview.replacements);
+            }
+            Ok(out)
         }
-        "edit_file" => {
-            ensure!(!task.spec.write_scopes.is_empty(), "当前任务无文件写入权限");
-            let preview =
-                preview_file_mutation_full(root, "edit_file", args, &task.spec.write_scopes)?;
-            atomic_replace(&preview.target, &preview.after)?;
-            Ok(json!({
-                "path": preview.display_path,
-                "replacements": preview.replacements,
-                "bytes": preview.after.len(),
-                "diff": preview.diff
-            }))
-        }
-        "run_command" => crate::command_execution::execute(task, args).await,
+        "bash" => crate::command_execution::execute(task, args).await,
         _ => bail!("未知工具：{name}"),
     }
 }
@@ -2039,8 +1956,16 @@ mod tests {
         assert!(resolve(temp.path(), "src/ReadMe", true, &scopes).is_err());
     }
 
+    async fn run(task: &Task, name: &str, args: Value) -> Result<Value> {
+        execute(task, name, &args).await
+    }
+
+    fn content(value: &Value) -> &str {
+        value["content"].as_str().unwrap()
+    }
+
     #[tokio::test]
-    async fn read_edit_glob_and_search_work_end_to_end() {
+    async fn read_edit_glob_and_grep_work_end_to_end() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("src")).unwrap();
         std::fs::create_dir_all(temp.path().join("target")).unwrap();
@@ -2050,37 +1975,28 @@ mod tests {
             "fn alpha() {\r\n    let x = 1;\r\n}\r\nfn beta() {\r\n    let x = 1;\r\n}\r\n",
         )
         .unwrap();
-
         let task = test_task(temp.path(), vec!["src".into()]);
 
-        // 1. glob_files skips target/ and returns sorted paths
-        let globbed = execute(&task, "glob_files", &json!({"pattern": "**/*.rs"}))
+        let globbed = run(&task, "glob", json!({"pattern": "**/*.rs"}))
             .await
             .unwrap();
-        assert_eq!(globbed["files"], json!(["src/lib.rs"]));
+        assert_eq!(content(&globbed), "src/lib.rs");
 
-        // 2. read_file with start_line / end_line
-        let read_out = execute(
+        let page = run(
             &task,
-            "read_file",
-            &json!({"path": "src/lib.rs", "start_line": 1, "end_line": 3}),
+            "read",
+            json!({"path": "src/lib.rs", "offset": 2, "limit": 2}),
         )
         .await
         .unwrap();
-        assert!(
-            read_out["numbered_content"]
-                .as_str()
-                .unwrap()
-                .contains("2:     let x = 1;")
-        );
-        assert_eq!(read_out["total_lines"], 6);
-        assert_eq!(read_out["truncated"], true);
+        assert!(content(&page).starts_with("2:     let x = 1;\n3: }\n"));
+        assert!(content(&page).contains("offset=4"));
+        assert_eq!(page["total_lines"], 6);
 
-        // 3. edit_file rejects ambiguous old_string with exact line numbers
-        let err = execute(
+        let err = run(
             &task,
-            "edit_file",
-            &json!({"path": "src/lib.rs", "old_string": "let x = 1;", "new_string": "let x = 2;"}),
+            "edit",
+            json!({"path": "src/lib.rs", "edits": [{"oldText": "let x = 1;", "newText": "let x = 2;"}]}),
         )
         .await
         .unwrap_err()
@@ -2090,19 +2006,17 @@ mod tests {
             "expected line numbers 2, 5 in error: {err}"
         );
 
-        // 4. edit_file matches LF input against CRLF file and preserves CRLF!
-        let edited = execute(
+        let edited = run(
             &task,
-            "edit_file",
-            &json!({
-                "path": "src/lib.rs",
-                "old_string": "fn alpha() {\n    let x = 1;\n}",
-                "new_string": "fn alpha() {\n    let x = 42;\n}"
-            }),
+            "edit",
+            json!({"path": "src/lib.rs", "edits": [
+                {"oldText": "fn alpha() {\n    let x = 1;\n}", "newText": "fn alpha() {\n    let x = 42;\n}"},
+                {"oldText": "fn beta()", "newText": "fn gamma()"}
+            ]}),
         )
         .await
         .unwrap();
-        assert_eq!(edited["replacements"], 1);
+        assert_eq!(edited["replacements"], 2);
         assert!(
             edited["diff"]
                 .as_str()
@@ -2110,18 +2024,327 @@ mod tests {
                 .contains("+    let x = 42;")
         );
         let disk = std::fs::read_to_string(temp.path().join("src/lib.rs")).unwrap();
-        assert!(disk.contains("fn alpha() {\r\n    let x = 42;\r\n}\r\n"));
+        assert_eq!(
+            disk,
+            "fn alpha() {\r\n    let x = 42;\r\n}\r\nfn gamma() {\r\n    let x = 1;\r\n}\r\n"
+        );
 
-        // 5. search_files with regex + context
-        let searched = execute(
+        let searched = run(
             &task,
-            "search_files",
-            &json!({"query": "let x = \\d+", "file_pattern": "*.rs", "context_lines": 1}),
+            "grep",
+            json!({"pattern": "let x = \\d+", "include": "*.rs", "context": 1}),
         )
         .await
         .unwrap();
-        assert_eq!(searched["matches"].as_array().unwrap().len(), 2);
-        assert_eq!(searched["matches"][0]["path"], "src/lib.rs");
-        assert_eq!(searched["matches"][0]["line"], 2);
+        assert_eq!(searched["matches"], 2);
+        assert_eq!(
+            content(&searched),
+            "src/lib.rs:1: fn alpha() {\nsrc/lib.rs:2:     let x = 42;\nsrc/lib.rs:3: }\n\
+             src/lib.rs:4: fn gamma() {\nsrc/lib.rs:5:     let x = 1;\nsrc/lib.rs:6: }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pages_by_lines_and_bytes_and_decodes_lossily() {
+        let temp = tempfile::tempdir().unwrap();
+        let lines: String = (1..=2500).map(|i| format!("row {i}\n")).collect();
+        std::fs::write(temp.path().join("many.txt"), lines).unwrap();
+        std::fs::write(temp.path().join("wide.txt"), "x".repeat(60 * 1024)).unwrap();
+        std::fs::write(temp.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
+        std::fs::write(temp.path().join("pic.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let task = test_task(temp.path(), vec![]);
+
+        let first = run(&task, "read", json!({"path": "many.txt"}))
+            .await
+            .unwrap();
+        assert!(content(&first).contains("2000: row 2000\n"));
+        assert!(!content(&first).contains("2001: "));
+        assert!(content(&first).contains("2000 行上限") && content(&first).contains("offset=2001"));
+        let rest = run(&task, "read", json!({"path": "many.txt", "offset": 2001}))
+            .await
+            .unwrap();
+        assert!(content(&rest).starts_with("2001: row 2001\n"));
+        assert!(content(&rest).ends_with("2500: row 2500\n"));
+        let beyond = run(&task, "read", json!({"path": "many.txt", "offset": 2501})).await;
+        assert!(beyond.unwrap_err().to_string().contains("共 2500 行"));
+
+        let wide = run(&task, "read", json!({"path": "wide.txt"}))
+            .await
+            .unwrap();
+        assert!(content(&wide).len() < 52 * 1024 && content(&wide).contains("超过 50 KB"));
+
+        let latin1 = run(&task, "read", json!({"path": "latin1.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(content(&latin1), "1: caf\u{fffd}\n");
+        assert!(latin1["note"].as_str().unwrap().contains("UTF-8"));
+
+        let image = run(&task, "read", json!({"path": "pic.png"})).await;
+        assert!(image.unwrap_err().to_string().contains("图片"));
+    }
+
+    #[tokio::test]
+    async fn paths_accept_absolute_inside_and_refuse_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+        std::fs::write(root.join("id.pem"), "key\n").unwrap();
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        let task = test_task(&root, vec!["*".into()]);
+
+        let absolute = root.join("a.txt");
+        let read = run(&task, "read", json!({"path": absolute.to_str().unwrap()}))
+            .await
+            .unwrap();
+        assert_eq!(content(&read), "1: hello\n");
+        let outside = std::env::temp_dir().join("coda-outside.txt");
+        assert!(
+            run(&task, "read", json!({"path": outside.to_str().unwrap()}))
+                .await
+                .is_err()
+        );
+
+        for path in [".env", "id.pem", ".ssh/config", ".git/config", ".env.local"] {
+            assert!(
+                run(&task, "read", json!({"path": path})).await.is_err(),
+                "{path}"
+            );
+            let write = run(&task, "write", json!({"path": path, "content": "x"})).await;
+            assert!(write.is_err(), "{path}");
+        }
+        let listed = run(&task, "ls", json!({})).await.unwrap();
+        assert_eq!(content(&listed), "a.txt");
+    }
+
+    #[tokio::test]
+    async fn edit_supports_replace_all_loose_match_bom_and_rejects_bad_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("doc.txt");
+        let task = test_task(temp.path(), vec!["*".into()]);
+        let edit = |edits: Value| run(&task, "edit", json!({"path": "doc.txt", "edits": edits}));
+
+        std::fs::write(&file, "\u{feff}a = 1\r\nb = 1\r\n").unwrap();
+        let all = edit(json!([{"oldText": "= 1", "newText": "= 2", "replaceAll": true}]))
+            .await
+            .unwrap();
+        assert_eq!(all["replacements"], 2);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "\u{feff}a = 2\r\nb = 2\r\n"
+        );
+
+        // Smart quotes, a fullwidth digit and trailing spaces only match loosely; only the
+        // matched bytes change, so the rest of each line, other edits and line endings stay.
+        std::fs::write(
+            &file,
+            "说“hi”，（注）  \r\nkeep  \nnum ２：µ\r\nlast line   \r\nexact\r\n",
+        )
+        .unwrap();
+        edit(json!([
+            {"oldText": "说\"hi\"", "newText": "说'hey'"},
+            {"oldText": "num 2", "newText": "num 3"},
+            {"oldText": "last line\nexact", "newText": "last\nlines"},
+            {"oldText": "keep", "newText": "kept"}
+        ]))
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "说'hey'，（注）  \r\nkept  \nnum 3：µ\r\nlast\r\nlines\r\n"
+        );
+        // A loose match that covers only part of a ligature is not a match.
+        std::fs::write(&file, "ﬁle\n").unwrap();
+        let partial = edit(json!([{"oldText": "ile", "newText": "x"}])).await;
+        assert!(partial.unwrap_err().to_string().contains("找不到"));
+        edit(json!([{"oldText": "file", "newText": "doc"}]))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "doc\n");
+
+        std::fs::write(&file, "one two three\n").unwrap();
+        let overlap = edit(json!([
+            {"oldText": "one two", "newText": "x"},
+            {"oldText": "two three", "newText": "y"}
+        ]))
+        .await;
+        assert!(overlap.unwrap_err().to_string().contains("重叠"));
+        let missing = edit(json!([{"oldText": "four", "newText": "4"}])).await;
+        assert!(missing.unwrap_err().to_string().contains("找不到"));
+        let noop = edit(json!([{"oldText": "one", "newText": "one"}])).await;
+        assert!(noop.unwrap_err().to_string().contains("没有改变"));
+        let patch = run(
+            &task,
+            "edit",
+            json!({"path": "doc.txt", "patch": "@@ -1 +1 @@"}),
+        )
+        .await;
+        assert!(patch.unwrap_err().to_string().contains("patch"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one two three\n");
+    }
+
+    #[tokio::test]
+    async fn ls_glob_and_grep_follow_the_contract() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join(".gitignore"), "logs/\n").unwrap();
+        std::fs::write(root.join("logs/run.log"), "needle\n").unwrap();
+        std::fs::write(root.join("B.md"), "b\n").unwrap();
+        std::fs::write(root.join("a.md"), "a\n").unwrap();
+        std::fs::write(root.join("src/old.rs"), "let needle = 1;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("src/deep/new.rs"), "a.b\naxb\n").unwrap();
+        std::fs::write(root.join("src/blob.bin"), b"needle\0binary").unwrap();
+        let task = test_task(root, vec![]);
+
+        let listed = run(&task, "ls", json!({})).await.unwrap();
+        assert_eq!(content(&listed), ".gitignore\na.md\nB.md\nlogs/\nsrc/");
+        let limited = run(&task, "ls", json!({"limit": 2})).await.unwrap();
+        assert!(content(&limited).starts_with(".gitignore\na.md\n\n[共 5 项"));
+
+        let newest = run(&task, "glob", json!({"pattern": "*.rs"}))
+            .await
+            .unwrap();
+        assert_eq!(content(&newest), "src/deep/new.rs\nsrc/old.rs");
+        let relative = run(
+            &task,
+            "glob",
+            json!({"pattern": "deep/*.rs", "path": "src"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(content(&relative), "src/deep/new.rs");
+        let hidden = run(&task, "glob", json!({"pattern": "*.log"}))
+            .await
+            .unwrap();
+        assert_eq!(content(&hidden), "(没有匹配的文件)");
+        let ignored = run(
+            &task,
+            "glob",
+            json!({"pattern": "*.log", "includeIgnored": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(content(&ignored), "logs/run.log");
+
+        let found = run(&task, "grep", json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert_eq!(content(&found), "src/old.rs:1: let needle = 1;\n");
+        let literal = run(&task, "grep", json!({"pattern": "a.b", "literal": true}))
+            .await
+            .unwrap();
+        assert_eq!(content(&literal), "src/deep/new.rs:1: a.b\n");
+        let regex = run(
+            &task,
+            "grep",
+            json!({"pattern": "A.B", "ignoreCase": true, "limit": 1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(regex["matches"], 1);
+        assert_eq!(regex["truncated"], true);
+        let single = run(
+            &task,
+            "grep",
+            json!({"pattern": "x", "path": "src/deep/new.rs"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(content(&single), "src/deep/new.rs:2: axb\n");
+        let invalid = run(&task, "grep", json!({"pattern": "(?=a)"})).await;
+        assert!(invalid.unwrap_err().to_string().contains("literal"));
+        assert!(
+            run(&task, "grep", json!({"pattern": "a", "context": 11}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn todo_plan_replaces_the_list_and_reads_legacy_todo_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut task = test_task(temp.path(), vec![]);
+        task.run_id = format!("todo-{}", uuid::Uuid::new_v4());
+        let plan = run(
+            &task,
+            "todoPlan",
+            json!({"title": "Ship", "items": [
+                {"content": "design", "status": "completed"},
+                {"content": "build", "status": "inProgress"},
+                {"id": "2", "content": "test", "status": "pending"},
+                {"content": "skip", "status": "cancelled"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan["title"], "Ship");
+        assert_eq!(plan["summary"]["inProgress"], 1);
+        let ids: Vec<_> = todos_for_run(&task.run_id)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, ["1", "2", "2_3", "4"]);
+        assert!(
+            run(
+                &task,
+                "todoPlan",
+                json!({"items": [{"content": "x", "status": "done"}]})
+            )
+            .await
+            .is_err()
+        );
+
+        let legacy = run(
+            &task,
+            "todo_write",
+            json!({"todos": [{"id": "a", "content": "old", "status": "in_progress"}]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy["items"][0]["status"], "inProgress");
+        assert_eq!(todos_for_run(&task.run_id)[0].status, "inProgress");
+        clear_todo_cache_for_run(&task.run_id);
+    }
+
+    #[test]
+    fn legacy_calls_map_to_the_new_contract() {
+        let (name, args) = canonical_call(
+            "read_file",
+            &json!({"path": "a.rs", "start_line": 3, "end_line": 7}),
+        );
+        assert_eq!(
+            (name, args),
+            ("read", json!({"path": "a.rs", "offset": 3, "limit": 5}))
+        );
+        let (name, args) = canonical_call(
+            "edit_file",
+            &json!({"path": "a.rs", "old_string": "x", "new_string": "y"}),
+        );
+        assert_eq!(name, "edit");
+        assert_eq!(
+            args,
+            json!({"path": "a.rs", "edits": [{"oldText": "x", "newText": "y", "replaceAll": false}]})
+        );
+        let (name, args) = canonical_call(
+            "search_files",
+            &json!({"query": "q", "is_regex": false, "file_pattern": "*.rs", "max_results": 5}),
+        );
+        assert_eq!(
+            (name, args),
+            (
+                "grep",
+                json!({"pattern": "q", "literal": true, "include": "*.rs", "limit": 5})
+            )
+        );
+        let (name, args) = canonical_call("run_command", &json!({"command": "ls"}));
+        assert_eq!(
+            (name, args),
+            ("bash", json!({"command": "ls", "timeout": 30}))
+        );
+        assert_eq!(canonical_call("gitStatus", &json!({})).0, "gitStatus");
+        assert_eq!(canonical_call("todo_read", &json!({})).0, "todo_read");
     }
 }

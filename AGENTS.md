@@ -11,7 +11,7 @@
 核心工程准则：
 1. **实用与简洁优先**：拒绝过度工程化、拒绝进程内模块“零信任互防”、拒绝遇到单次 I/O 或上游异常就永久锁死用户项目/数据库的自残式防守。
 2. **保护用户源码原貌**：独立 CLI 在 Windows 使用 DPAPI，在 macOS 使用 Keychain，在具备 Secret Service 的 Linux/Android 终端使用系统钥匙串。嵌入内核的凭据归宿主。输出使用精确已知密钥脱敏（`secrets::scrub`），严禁用宽泛启发式正则篡改模型输出或拦截合法业务代码写入。
-3. **可审阅与可恢复**：文件修改（`edit_file` / `write_file`）前记录原文件快照并展示真实行级 Unified Diff；启动恢复将未决运行态重置为 `interrupted` 并允许用户无缝继续或回滚。
+3. **可审阅与可恢复**：文件修改（`edit` / `write`）前记录原文件快照并展示真实行级 Unified Diff；启动恢复将未决运行态重置为 `interrupted` 并允许用户无缝继续或回滚。
 4. **直接编译与并行测试**：修改代码后直接运行 `cargo check --workspace --all-targets` 与 `cargo test`，无需重型窗口锁或双哈希账本仪式。
 
 ## 常用构建与验证命令

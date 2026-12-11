@@ -105,6 +105,10 @@ impl TaskRepository for CliTaskRepository<'_> {
     fn consume_resume_inputs(&self, task: &Task) -> Result<Task> {
         self.0.consume_resume_inputs(task)
     }
+
+    fn round_limit(&self, task: &Task) -> Option<usize> {
+        crate::goal::round_limit(task)
+    }
 }
 
 pub(crate) struct CliCredentialSource<'a>(pub(crate) &'a Engine);
@@ -182,9 +186,7 @@ impl Engine {
                 .composition
                 .computer
                 .save_enabled_for(Path::new(&task.workspace))
-                && available
-                    .iter()
-                    .any(|t| t["function"]["name"] == "write_file");
+                && available.iter().any(|t| t["function"]["name"] == "write");
             available.extend(
                 crate::computer::definitions()
                     .into_iter()
@@ -200,7 +202,7 @@ impl Engine {
             available.push(crate::workspace::parallel_exploration_definition());
             for tool in crate::workspace::definitions(task) {
                 if let Some(name) = tool["function"]["name"].as_str()
-                    && matches!(name, "git_status" | "todo_write" | "todo_read")
+                    && matches!(name, "gitStatus" | "todoPlan")
                     && !available
                         .iter()
                         .any(|existing| existing["function"]["name"] == name)
@@ -242,6 +244,7 @@ impl ToolExecutor for CliToolExecutor<'_> {
                 .validate_task(task, true, false)?;
         }
         let mut available = self.0.context_builtin_tools(task)?;
+        available.extend(crate::goal::prepare_round(&self.0.store, task)?);
         let mut mcp_targets = HashMap::new();
         if task.spec.tools
             && task.spec.allow_commands

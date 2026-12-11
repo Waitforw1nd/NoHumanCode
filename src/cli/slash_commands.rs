@@ -99,6 +99,13 @@ pub(super) const COMMANDS: &[SlashCommandSpec] = &[
         false
     ),
     cmd!(
+        "goal",
+        &[],
+        "/goal [<objective> [--rounds N] | continue [--rounds N] | stop | cancel]",
+        "Set, view or continue the session goal",
+        false
+    ),
+    cmd!(
         "jobs",
         &[],
         "/jobs [command]",

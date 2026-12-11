@@ -13,12 +13,14 @@ extern crate self as coda;
 #[cfg(feature = "standalone")]
 pub(crate) use codacli_core::agent_loop;
 #[cfg(feature = "standalone")]
+pub(crate) use codacli_core::runtime_seams;
+#[cfg(feature = "standalone")]
+pub use codacli_core::tool_results;
+#[cfg(feature = "standalone")]
 pub use codacli_core::{
     agent_runtime, domain, kernel_embedded, messages, provider, provider_runtime,
     provider_transport, provider_usage,
 };
-#[cfg(feature = "standalone")]
-pub(crate) use codacli_core::{runtime_seams, tool_results};
 
 #[cfg(feature = "standalone")]
 pub mod approval;
@@ -44,6 +46,8 @@ pub mod exploration_jobs;
 pub mod git_diff;
 #[cfg(feature = "standalone")]
 pub(crate) mod git_worktree;
+#[cfg(feature = "standalone")]
+pub mod goal;
 #[cfg(feature = "standalone")]
 pub mod host_configuration;
 #[cfg(feature = "standalone")]

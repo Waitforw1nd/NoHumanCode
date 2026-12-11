@@ -18,6 +18,8 @@ use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 pub const CONTEXT_COMPACT_BYTES: usize = 600_000;
+/// The error a standalone turn ends with when it used every model request it was allowed.
+pub const ROUND_LIMIT_ERROR: &str = "达到工具轮数上限；请检查结果后继续此成员";
 const CONTEXT_COMPACT_MESSAGES: usize = 60;
 const CONTEXT_KEEP_RECENT_MESSAGES: usize = 16;
 const CONTEXT_RECENT_MAX_BYTES: usize = 360_000;
@@ -49,15 +51,14 @@ pub fn add_completion_usage(task: &mut Task, usage: &Value) -> Result<()> {
 }
 
 pub fn agent_tool_class(name: Option<&str>) -> ToolClass {
-    match name {
-        Some("read_file" | "explore_files" | "explore_parallel" | "git_status") => ToolClass::Read,
+    match name.map(crate::tool_results::canonical_tool_name) {
+        Some("read" | "explore_files" | "explore_parallel" | "gitStatus") => ToolClass::Read,
         Some(name) if crate::tool_results::is_computer_read(name) => ToolClass::Read,
-        Some("list_files" | "glob_files") => ToolClass::List,
-        Some("search_files") => ToolClass::Search,
-        Some("write_file" | "edit_file" | "computer_save_as") => ToolClass::Write,
-        Some("run_command") => ToolClass::Command,
+        Some("ls" | "glob") => ToolClass::List,
+        Some("grep") => ToolClass::Search,
+        Some("write" | "edit" | "computer_save_as") => ToolClass::Write,
+        Some("bash") => ToolClass::Command,
         Some(n) if n.starts_with("mcp__") => ToolClass::Command,
-        Some("todo_write" | "todo_read") => ToolClass::Other,
         _ => ToolClass::Other,
     }
 }
@@ -252,24 +253,25 @@ fn summarize_compacted_units(units: &[Vec<NeutralMessage>]) -> String {
                     for call in msg.tool_calls() {
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                        match call.name.as_str() {
-                            "write_file" | "edit_file" => {
+                        match crate::tool_results::canonical_tool_name(&call.name) {
+                            "write" | "edit" => {
                                 if let Some(p) = args["path"].as_str() {
                                     push_unique(&mut files_modified, p.to_owned(), 40);
                                 }
                             }
-                            "read_file" | "list_files" => {
+                            "read" | "ls" => {
                                 if let Some(p) = args["path"].as_str() {
                                     push_unique(&mut files_inspected, p.to_owned(), 40);
                                 }
                             }
-                            "glob_files" => {
+                            "glob" => {
                                 if let Some(pat) = args["pattern"].as_str() {
                                     push_unique(&mut files_inspected, format!("glob:{pat}"), 40);
                                 }
                             }
-                            "search_files" => {
-                                if let Some(q) = args["query"].as_str() {
+                            "grep" => {
+                                if let Some(q) = args["pattern"].as_str().or(args["query"].as_str())
+                                {
                                     let short: String = q.chars().take(40).collect();
                                     push_unique(
                                         &mut files_inspected,
@@ -278,10 +280,10 @@ fn summarize_compacted_units(units: &[Vec<NeutralMessage>]) -> String {
                                     );
                                 }
                             }
-                            "git_status" => {
-                                push_unique(&mut files_inspected, "git_status".to_owned(), 40);
+                            "gitStatus" => {
+                                push_unique(&mut files_inspected, "gitStatus".to_owned(), 40);
                             }
-                            "run_command" => {
+                            "bash" => {
                                 if let Some(cmd) = args["command"].as_str() {
                                     let short: String = cmd.trim().chars().take(80).collect();
                                     push_unique(&mut commands_run, short.replace('\n', "; "), 20);
@@ -327,7 +329,7 @@ fn summarize_compacted_units(units: &[Vec<NeutralMessage>]) -> String {
         ));
     }
     summary.push_str(
-        "Note: Re-read any file with `read_file` before editing if its exact current lines are not in recent messages.",
+        "Note: Re-read any file with `read` before editing if its exact current lines are not in recent messages.",
     );
     summary
 }
@@ -409,7 +411,8 @@ where
     *task = repo.consume_resume_inputs(task)?;
 
     let mut announced_logins = HashSet::new();
-    for round in 0..task.spec.max_rounds {
+    let max_rounds = repo.round_limit(task).unwrap_or(task.spec.max_rounds);
+    for round in 0..max_rounds {
         if cancel.is_cancelled() {
             if controller.is_embedded() {
                 controller.on_aborted(task, "", "").await?;
@@ -636,7 +639,7 @@ where
             StrategyInput::BeforeCompletion { tools: &classes },
             &context_messages,
             round,
-            task.spec.max_rounds,
+            max_rounds,
         )?;
         ensure!(!cancel.is_cancelled(), "任务已停止");
         let StrategyAction::UseTools(indices) = decision else {
@@ -699,7 +702,7 @@ where
             StrategyInput::AfterCompletion { outcome },
             &post_context,
             round,
-            task.spec.max_rounds,
+            max_rounds,
         )?;
         ensure!(!cancel.is_cancelled(), "任务已停止");
         if !has_tool_calls {
@@ -739,7 +742,7 @@ where
         controller.on_max_rounds_reached(task).await?;
         return Ok(());
     }
-    anyhow::bail!("达到工具轮数上限；请检查结果后继续此成员")
+    anyhow::bail!(ROUND_LIMIT_ERROR)
 }
 
 #[cfg(test)]

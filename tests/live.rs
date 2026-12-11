@@ -72,7 +72,7 @@ async fn coda_live_stream_and_coding_tool() {
         assert_eq!(task.output.trim(), "323");
         println!("{}: streaming + native scheduling passed", task.route.model);
     }
-    let run=engine.start(RunRequest{kind:SessionKind::Team,title:"Rust live file tool".into(),tasks:vec![TaskSpec{name:"file-check".into(),role:"coding-tool-check".into(),route_id:"sol".into(),prompt:"Use write_file to create smoke/result.txt with exactly rust-live-ok (no newline). Then read_file to verify the exact content. Do not use commands. Reply OK after verification.".into(),depends_on:vec![],write_scopes:vec!["smoke".into()],tools:true,allow_commands:false,max_rounds:5}]}).await.unwrap();
+    let run=engine.start(RunRequest{kind:SessionKind::Team,title:"Rust live file tool".into(),tasks:vec![TaskSpec{name:"file-check".into(),role:"coding-tool-check".into(),route_id:"sol".into(),prompt:"Use write to create smoke/result.txt with exactly rust-live-ok (no newline). Then read to verify the exact content. Do not use commands. Reply OK after verification.".into(),depends_on:vec![],write_scopes:vec!["smoke".into()],tools:true,allow_commands:false,max_rounds:5}]}).await.unwrap();
     let finished = wait(&engine, &run.id).await;
     if finished.tasks[0].status != "completed" {
         for event in engine.store.events(&run.id, 0).unwrap() {
@@ -92,7 +92,7 @@ async fn coda_live_stream_and_coding_tool() {
     assert!(
         events
             .iter()
-            .any(|e| e.kind == "tool_start" && e.data["name"] == "read_file")
+            .any(|e| e.kind == "tool_start" && e.data["name"] == "read")
     );
     println!("gpt-5.6-sol: native tool write + read verification passed");
 }

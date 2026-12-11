@@ -167,12 +167,12 @@ impl fmt::Display for ApprovalError {
 impl std::error::Error for ApprovalError {}
 
 pub fn classify(tool_name: &str) -> ToolEffect {
-    match tool_name {
-        "list_files" | "glob_files" | "read_file" | "explore_files" | "explore_parallel"
-        | "search_files" | "git_status" | "todo_write" | "todo_read" => ToolEffect::None,
+    match crate::tool_results::canonical_tool_name(tool_name) {
+        "ls" | "glob" | "read" | "explore_files" | "explore_parallel" | "grep" | "gitStatus"
+        | "todoPlan" | "todo_read" | "updateGoal" => ToolEffect::None,
         name if crate::tool_results::is_computer_read(name) => ToolEffect::None,
-        "write_file" | "edit_file" | "computer_save_as" => ToolEffect::WriteFs,
-        "run_command" => ToolEffect::ExecCommand,
+        "write" | "edit" | "computer_save_as" => ToolEffect::WriteFs,
+        "bash" => ToolEffect::ExecCommand,
         _ => ToolEffect::Unknown,
     }
 }
@@ -343,58 +343,40 @@ pub(crate) fn save_snapshot(target: &Path, args: &Value) -> Result<Value> {
 }
 
 pub fn preview(tool_name: &str, args: &Value) -> String {
+    let (tool_name, args) = crate::workspace::canonical_call(tool_name, args);
     let text = match tool_name {
         "computer_save_as" => format!(
             "computer_save_as; expected text (read-only):\n{}",
             truncate_chars(args["expected_text"].as_str().unwrap_or(""), 1024)
         ),
-        "write_file" => {
-            let path = args["path"].as_str().unwrap_or("");
-            let normalized = scope_path(path).unwrap_or_else(|_| "[invalid-path]".into());
+        "write" => {
+            let normalized = display_path(args["path"].as_str().unwrap_or(""));
             let content = args["content"].as_str().unwrap_or("");
             let bytes = content.len();
             let lines = content.lines().count();
-            format!("write_file {normalized} ({bytes} bytes, {lines} lines)")
+            format!("write {normalized} ({bytes} bytes, {lines} lines)")
         }
-        "edit_file" => {
-            let path = args["path"].as_str().unwrap_or("");
-            let normalized = scope_path(path).unwrap_or_else(|_| "[invalid-path]".into());
-            if let Some(patch) = args.get("patch").and_then(Value::as_str) {
-                let snippet = compact_diff_lines(patch, 6, 160);
-                if snippet.is_empty() {
-                    format!("edit_file {normalized} (patch)")
-                } else {
-                    format!("edit_file {normalized} (patch)\n{snippet}")
-                }
-            } else if let Some(edits) = args.get("edits").and_then(Value::as_array) {
-                let first_old = edits
-                    .first()
-                    .and_then(|e| e["old_string"].as_str())
-                    .unwrap_or("");
-                let first_new = edits
-                    .first()
-                    .and_then(|e| e["new_string"].as_str())
-                    .unwrap_or("");
-                let diff = crate::git_diff::unified_diff(&normalized, first_old, first_new, 1);
-                let snippet = compact_diff_lines(&diff, 6, 160);
-                if snippet.is_empty() {
-                    format!("edit_file {normalized} ({} edits)", edits.len())
-                } else {
-                    format!("edit_file {normalized} ({} edits)\n{snippet}", edits.len())
-                }
+        "edit" => {
+            let normalized = display_path(args["path"].as_str().unwrap_or(""));
+            let edits = args["edits"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let text = |field: &str| edits.first().and_then(|e| e[field].as_str()).unwrap_or("");
+            let diff =
+                crate::git_diff::unified_diff(&normalized, text("oldText"), text("newText"), 1);
+            let snippet = compact_diff_lines(&diff, 6, 160);
+            let label = match edits.len() {
+                0 | 1 => format!("edit {normalized}"),
+                n => format!("edit {normalized} ({n} edits)"),
+            };
+            if snippet.is_empty() {
+                label
             } else {
-                let old_s = args["old_string"].as_str().unwrap_or("");
-                let new_s = args["new_string"].as_str().unwrap_or("");
-                let diff = crate::git_diff::unified_diff(&normalized, old_s, new_s, 1);
-                let snippet = compact_diff_lines(&diff, 6, 160);
-                if snippet.is_empty() {
-                    format!("edit_file {normalized}")
-                } else {
-                    format!("edit_file {normalized}\n{snippet}")
-                }
+                format!("{label}\n{snippet}")
             }
         }
-        "run_command" => {
+        "bash" => {
             let command = args["command"].as_str().unwrap_or("");
             truncate_chars(&redacted_text(&strip_env_refs(command)), 160)
         }
@@ -403,18 +385,29 @@ pub fn preview(tool_name: &str, args: &Value) -> String {
     redacted_text(&text)
 }
 
+/// Project-relative display of a tool path; absolute paths are shown as given (ADR-020).
+fn display_path(path: &str) -> String {
+    scope_path(path).unwrap_or_else(|_| {
+        if Path::new(path).is_absolute() {
+            path.replace('\\', "/")
+        } else {
+            "[invalid-path]".into()
+        }
+    })
+}
+
 /// Generates a rich approval summary including a real unified diff snippet against the workspace.
 pub fn summary(task: &crate::domain::Task, tool_name: &str, args: &Value) -> String {
-    if matches!(tool_name, "write_file" | "edit_file") {
+    let canonical = crate::tool_results::canonical_tool_name(tool_name);
+    if matches!(canonical, "write" | "edit") {
         let root = Path::new(&task.workspace);
         if let Ok(diff) =
             crate::workspace::preview_file_diff(root, tool_name, args, &task.spec.write_scopes)
         {
-            let path = args["path"].as_str().unwrap_or("");
-            let normalized = scope_path(path).unwrap_or_else(|_| "[invalid-path]".into());
+            let normalized = display_path(args["path"].as_str().unwrap_or(""));
             let snippet = compact_diff_lines(&diff, 12, 320);
             if !snippet.is_empty() {
-                return redacted_text(&format!("{tool_name} {normalized}\n{snippet}"));
+                return redacted_text(&format!("{canonical} {normalized}\n{snippet}"));
             }
         }
     }
@@ -538,16 +531,21 @@ mod tests {
 
     #[test]
     fn classifies_modern_toolset_and_includes_diff_summary() {
-        assert_eq!(classify("list_files"), ToolEffect::None);
-        assert_eq!(classify("glob_files"), ToolEffect::None);
-        assert_eq!(classify("read_file"), ToolEffect::None);
-        assert_eq!(classify("search_files"), ToolEffect::None);
-        assert_eq!(classify("git_status"), ToolEffect::None);
-        assert_eq!(classify("todo_write"), ToolEffect::None);
+        for (name, legacy, effect) in [
+            ("ls", "list_files", ToolEffect::None),
+            ("glob", "glob_files", ToolEffect::None),
+            ("read", "read_file", ToolEffect::None),
+            ("grep", "search_files", ToolEffect::None),
+            ("gitStatus", "git_status", ToolEffect::None),
+            ("todoPlan", "todo_write", ToolEffect::None),
+            ("write", "write_file", ToolEffect::WriteFs),
+            ("edit", "edit_file", ToolEffect::WriteFs),
+            ("bash", "run_command", ToolEffect::ExecCommand),
+        ] {
+            assert_eq!(classify(name), effect, "{name}");
+            assert_eq!(classify(legacy), effect, "{legacy}");
+        }
         assert_eq!(classify("todo_read"), ToolEffect::None);
-        assert_eq!(classify("write_file"), ToolEffect::WriteFs);
-        assert_eq!(classify("edit_file"), ToolEffect::WriteFs);
-        assert_eq!(classify("run_command"), ToolEffect::ExecCommand);
         assert_eq!(classify("run_wasm"), ToolEffect::Unknown);
 
         let dir = tempfile::tempdir().unwrap();
@@ -592,32 +590,46 @@ mod tests {
             updated_at: 1,
         };
 
-        assert_eq!(evaluate(&task, "glob_files"), PolicyDecision::Allow);
-        assert_eq!(evaluate(&task, "git_status"), PolicyDecision::Allow);
-        assert_eq!(evaluate(&task, "todo_write"), PolicyDecision::Allow);
-        assert_eq!(evaluate(&task, "todo_read"), PolicyDecision::Allow);
-        assert_eq!(
-            evaluate(&task, "edit_file"),
-            PolicyDecision::RequireApproval
-        );
+        for name in ["glob", "gitStatus", "todoPlan", "git_status", "todo_read"] {
+            assert_eq!(evaluate(&task, name), PolicyDecision::Allow, "{name}");
+        }
+        for name in ["edit", "edit_file"] {
+            assert_eq!(evaluate(&task, name), PolicyDecision::RequireApproval);
+        }
         assert!(within_write_scopes("src/app.rs", &task.spec.write_scopes));
         assert!(!within_write_scopes(
             "docs/readme.md",
             &task.spec.write_scopes
         ));
 
+        // A pending approval recorded under the legacy name renders like the new call.
         let edit_args = json!({
+            "path": "src/app.rs",
+            "edits": [{"oldText": "old_call();", "newText": "new_call();"}]
+        });
+        let legacy_args = json!({
             "path": "src/app.rs",
             "old_string": "old_call();",
             "new_string": "new_call();"
         });
+        for (name, args) in [("edit", &edit_args), ("edit_file", &legacy_args)] {
+            assert_eq!(
+                evaluate_call(&task, name, args),
+                PolicyDecision::RequireApproval
+            );
+            let sum = summary(&task, name, args);
+            assert!(sum.starts_with("edit src/app.rs\n"), "{sum}");
+            assert!(sum.contains("-    old_call();"));
+            assert!(sum.contains("+    new_call();"));
+            let preview = preview(name, args);
+            assert!(preview.starts_with("edit src/app.rs\n"), "{preview}");
+            assert!(preview.contains("-old_call();") && preview.contains("+new_call();"));
+        }
+        let legacy_command = json!({"command": "cargo test", "timeout_seconds": 5});
+        assert_eq!(preview("run_command", &legacy_command), "cargo test");
         assert_eq!(
-            evaluate_call(&task, "edit_file", &edit_args),
-            PolicyDecision::RequireApproval
+            preview("bash", &json!({"command": "cargo test"})),
+            "cargo test"
         );
-        let sum = summary(&task, "edit_file", &edit_args);
-        assert!(sum.contains("edit_file src/app.rs"));
-        assert!(sum.contains("-    old_call();"));
-        assert!(sum.contains("+    new_call();"));
     }
 }

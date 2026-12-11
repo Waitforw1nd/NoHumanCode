@@ -45,7 +45,7 @@ fn sample_task(root: &std::path::Path) -> Task {
 }
 
 #[tokio::test]
-async fn edit_file_glob_search_pagination_and_git_diff_end_to_end() {
+async fn edit_glob_grep_pagination_and_git_diff_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -85,35 +85,35 @@ async fn edit_file_glob_search_pagination_and_git_diff_end_to_end() {
 
     let task = sample_task(root);
 
-    // 1. glob_files discovers Rust files
-    let globbed = workspace::execute(&task, "glob_files", &json!({"pattern": "**/*.rs"}))
+    // 1. glob discovers Rust files
+    let globbed = workspace::execute(&task, "glob", &json!({"pattern": "**/*.rs"}))
         .await
         .unwrap();
-    assert_eq!(globbed["files"], json!(["src/auth.rs"]));
+    assert_eq!(globbed["content"], "src/auth.rs");
 
-    // 2. read_file supports 1-based line range pagination with line numbers
+    // 2. read pages with a 1-based offset and numbered lines
     let read = workspace::execute(
         &task,
-        "read_file",
-        &json!({"path": "src/auth.rs", "start_line": 6, "end_line": 8}),
+        "read",
+        &json!({"path": "src/auth.rs", "offset": 6, "limit": 3}),
     )
     .await
     .unwrap();
-    assert!(
-        read["numbered_content"]
-            .as_str()
-            .unwrap()
-            .contains("6: pub fn check()")
+    assert_eq!(
+        read["content"],
+        "6: pub fn check() -> bool {\n7:     false\n8: }\n"
     );
 
-    // 3. edit_file surgically edits without mangling password/cancel_token/Bearer strings
+    // 3. edit surgically edits without mangling password/cancel_token/Bearer strings
     let edited = workspace::execute(
         &task,
-        "edit_file",
+        "edit",
         &json!({
             "path": "src/auth.rs",
-            "old_string": "pub fn check() -> bool {\n    false\n}",
-            "new_string": "pub fn check(header: &str) -> bool {\n    header.starts_with(\"Bearer \")\n}"
+            "edits": [{
+                "oldText": "pub fn check() -> bool {\n    false\n}",
+                "newText": "pub fn check(header: &str) -> bool {\n    header.starts_with(\"Bearer \")\n}"
+            }]
         }),
     )
     .await
@@ -129,15 +129,21 @@ async fn edit_file_glob_search_pagination_and_git_diff_end_to_end() {
     assert!(saved.contains("pub cancel_token: String"));
     assert!(saved.contains("Bearer "));
 
-    // 4. search_files supports regex
+    // 4. grep uses Rust regex syntax and prints path:line: text
     let searched = workspace::execute(
         &task,
-        "search_files",
-        &json!({"query": "starts_with\\(\"Bearer", "file_pattern": "*.rs"}),
+        "grep",
+        &json!({"pattern": "starts_with\\(\"Bearer", "include": "*.rs"}),
     )
     .await
     .unwrap();
-    assert_eq!(searched["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(searched["matches"], 1);
+    assert!(
+        searched["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("src/auth.rs:7:")
+    );
 
     // 5. git_diff reads real line-level diff without requiring ceremony tickets
     let gdiff = read_git_diff(
@@ -203,11 +209,20 @@ async fn gitignore_filtering_respects_negation_dirs_rooted_and_include_ignored()
 
     let task = sample_task(root);
 
-    // 1. glob_files filters .gitignore by default while honoring !keep.ignored.rs and nested .gitignore
-    let glob_default = workspace::execute(&task, "glob_files", &json!({"pattern": "**/*"}))
+    let lines = |value: &serde_json::Value| -> Vec<String> {
+        value["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // 1. glob filters .gitignore by default while honoring !keep.ignored.rs and nested .gitignore
+    let glob_default = workspace::execute(&task, "glob", &json!({"pattern": "**/*"}))
         .await
         .unwrap();
-    let files: Vec<String> = serde_json::from_value(glob_default["files"].clone()).unwrap();
+    let files = lines(&glob_default);
     assert!(files.contains(&"src/main.rs".to_owned()));
     assert!(files.contains(&"src/keep.ignored.rs".to_owned()));
     assert!(files.contains(&"src/root_only.txt".to_owned()));
@@ -219,34 +234,32 @@ async fn gitignore_filtering_respects_negation_dirs_rooted_and_include_ignored()
     assert!(!files.contains(&"src/nested/local_gen.rs".to_owned()));
     assert!(!files.contains(&".env".to_owned()));
 
-    // 2. glob_files with include_ignored: true reveals gitignored files, but keeps .env forbidden!
+    // 2. glob with includeIgnored reveals gitignored files, but keeps .env forbidden
     let glob_all = workspace::execute(
         &task,
-        "glob_files",
-        &json!({"pattern": "**/*", "include_ignored": true}),
+        "glob",
+        &json!({"pattern": "**/*", "includeIgnored": true}),
     )
     .await
     .unwrap();
-    let all_files: Vec<String> = serde_json::from_value(glob_all["files"].clone()).unwrap();
+    let all_files = lines(&glob_all);
     assert!(all_files.contains(&"src/skip.ignored.rs".to_owned()));
     assert!(all_files.contains(&"build/out.rs".to_owned()));
     assert!(all_files.contains(&"root_only.txt".to_owned()));
     assert!(all_files.contains(&"src/nested/local_gen.rs".to_owned()));
     assert!(!all_files.contains(&".env".to_owned()));
 
-    // 3. search_files filters .gitignore by default and supports include_ignored: true
+    // 3. grep filters .gitignore
     let search_default = workspace::execute(
         &task,
-        "search_files",
-        &json!({"query": "needle_token", "file_pattern": "*.rs"}),
+        "grep",
+        &json!({"pattern": "needle_token", "include": "*.rs"}),
     )
     .await
     .unwrap();
-    let matched_paths: Vec<String> = search_default["matches"]
-        .as_array()
-        .unwrap()
+    let matched_paths: Vec<String> = lines(&search_default)
         .iter()
-        .map(|m| m["path"].as_str().unwrap().to_owned())
+        .map(|line| line.split(':').next().unwrap().to_owned())
         .collect();
     assert_eq!(
         matched_paths,
@@ -257,41 +270,19 @@ async fn gitignore_filtering_respects_negation_dirs_rooted_and_include_ignored()
         ]
     );
 
-    // 4. list_files hides build/ and root_only.txt at root unless include_ignored: true
-    let listed = workspace::execute(&task, "list_files", &json!({"path": "."}))
+    // 4. ls lists a directory explicitly without .gitignore filtering, never credentials
+    let listed = workspace::execute(&task, "ls", &json!({"path": "."}))
         .await
         .unwrap();
-    let names: Vec<String> = listed["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(names.contains(&"src".to_owned()));
-    assert!(!names.contains(&"build".to_owned()));
-    assert!(!names.contains(&"root_only.txt".to_owned()));
+    let names = lines(&listed);
+    assert!(names.contains(&"src/".to_owned()));
+    assert!(names.contains(&"build/".to_owned()));
+    assert!(names.contains(&"root_only.txt".to_owned()));
     assert!(!names.contains(&".env".to_owned()));
-
-    let listed_all = workspace::execute(
-        &task,
-        "list_files",
-        &json!({"path": ".", "include_ignored": true}),
-    )
-    .await
-    .unwrap();
-    let all_names: Vec<String> = listed_all["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(all_names.contains(&"build".to_owned()));
-    assert!(all_names.contains(&"root_only.txt".to_owned()));
-    assert!(!all_names.contains(&".env".to_owned()));
 }
 
 #[tokio::test]
-async fn edit_file_supports_unified_patch_hunks_with_offset_and_whitespace_tolerance() {
+async fn edit_rejects_patch_form_and_tolerates_trailing_whitespace() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
@@ -323,29 +314,36 @@ async fn edit_file_supports_unified_patch_hunks_with_offset_and_whitespace_toler
  }
 ";
 
-    let preview_diff = workspace::preview_file_diff(
-        root,
-        "edit_file",
-        &json!({"path": "src/service.rs", "patch": patch}),
-        &task.spec.write_scopes,
-    )
-    .unwrap();
-    assert!(preview_diff.contains("+    let base = x + 10;"));
-    assert!(preview_diff.contains("+\"v2\"") || preview_diff.contains("+    \"v2\""));
+    let before = std::fs::read_to_string(root.join("src/service.rs")).unwrap();
+    for name in ["edit", "edit_file"] {
+        let error = workspace::execute(
+            &task,
+            name,
+            &json!({"path": "src/service.rs", "patch": patch}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("patch"), "{error}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/service.rs")).unwrap(),
+        before
+    );
 
-    let edited = workspace::execute(
-        &task,
-        "edit_file",
-        &json!({
-            "path": "src/service.rs",
-            "patch": patch
-        }),
-    )
-    .await
-    .unwrap();
+    // The first line carries trailing spaces that the model left out; the loose match still
+    // finds it and changes only the bytes it covers.
+    let edits = json!({"path": "src/service.rs", "edits": [
+        {"oldText": "pub fn compute(x: i32) -> i32 {\n    let base = x + 1;\n    base * 2\n}", "newText": "pub fn compute(x: i32) -> i32 {\n    let base = x + 10;\n    let scaled = base * 3;\n    scaled\n}"},
+        {"oldText": "    \"v1\"", "newText": "    \"v2\""}
+    ]});
+    let preview_diff =
+        workspace::preview_file_diff(root, "edit", &edits, &task.spec.write_scopes).unwrap();
+    assert!(preview_diff.contains("+    let base = x + 10;"));
+    let edited = workspace::execute(&task, "edit", &edits).await.unwrap();
     assert_eq!(edited["replacements"], 2);
 
     let updated = std::fs::read_to_string(root.join("src/service.rs")).unwrap();
+    assert!(updated.starts_with("// header 1\n// header 2\n// header 3\n"));
     assert!(updated.contains("let base = x + 10;\n    let scaled = base * 3;\n    scaled"));
     assert!(updated.contains("\"v2\""));
 }
@@ -387,33 +385,35 @@ async fn git_status_and_session_todo_tools_work_without_approval_friction() {
     let mut task = sample_task(root);
     task.run_id = format!("todo-git-status-run-{}", uuid::Uuid::new_v4());
 
-    // Policy checks: git_status, todo_write, todo_read are classified as ToolEffect::None (Allow)
-    assert_eq!(approval::classify("git_status"), ToolEffect::None);
-    assert_eq!(approval::classify("todo_write"), ToolEffect::None);
-    assert_eq!(approval::classify("todo_read"), ToolEffect::None);
-    assert_eq!(
-        approval::evaluate(&task, "git_status"),
-        PolicyDecision::Allow
-    );
-    assert_eq!(
-        approval::evaluate(&task, "todo_write"),
-        PolicyDecision::Allow
-    );
-    assert_eq!(
-        approval::evaluate(&task, "todo_read"),
-        PolicyDecision::Allow
-    );
+    // gitStatus and todoPlan (and their legacy names) need no approval
+    for name in [
+        "gitStatus",
+        "todoPlan",
+        "git_status",
+        "todo_write",
+        "todo_read",
+    ] {
+        assert_eq!(approval::classify(name), ToolEffect::None, "{name}");
+        assert_eq!(
+            approval::evaluate(&task, name),
+            PolicyDecision::Allow,
+            "{name}"
+        );
+    }
 
     let defs = workspace::definitions(&task);
-    for expected_tool in ["git_status", "todo_write", "todo_read"] {
+    for legacy in ["git_status", "todo_write", "todo_read"] {
+        assert!(defs.iter().all(|d| d["function"]["name"] != legacy));
+    }
+    for expected_tool in ["gitStatus", "todoPlan"] {
         assert!(
             defs.iter().any(|d| d["function"]["name"] == expected_tool),
             "expected {expected_tool} in workspace::definitions"
         );
     }
 
-    // 1. Clean git_status
-    let clean_status = workspace::execute(&task, "git_status", &json!({}))
+    // 1. Clean gitStatus
+    let clean_status = workspace::execute(&task, "gitStatus", &json!({}))
         .await
         .unwrap();
     assert_eq!(clean_status["clean"], true);
@@ -429,7 +429,7 @@ async fn git_status_and_session_todo_tools_work_without_approval_friction() {
     std::fs::write(root.join("tracked.rs"), "pub fn v() -> u32 {\n    2\n}\n").unwrap();
     std::fs::write(root.join("notes.txt"), "draft\n").unwrap();
 
-    let dirty_status = workspace::execute(&task, "git_status", &json!({}))
+    let dirty_status = workspace::execute(&task, "gitStatus", &json!({}))
         .await
         .unwrap();
     assert_eq!(dirty_status["clean"], false);
@@ -443,14 +443,14 @@ async fn git_status_and_session_todo_tools_work_without_approval_friction() {
             .contains("tracked.rs")
     );
 
-    // 3. todo_write & todo_read & workspace::todos_for_run
+    // 3. todoPlan replaces the session plan
     let written = workspace::execute(
         &task,
-        "todo_write",
+        "todoPlan",
         &json!({
-            "todos": [
+            "items": [
                 {"id": "1", "content": "Inspect git_status", "status": "completed"},
-                {"id": "2", "content": "Apply unified patch", "status": "in_progress"},
+                {"id": "2", "content": "Apply unified patch", "status": "inProgress"},
                 {"id": "3", "content": "Verify tests", "status": "pending"}
             ]
         }),
@@ -459,13 +459,13 @@ async fn git_status_and_session_todo_tools_work_without_approval_friction() {
     .unwrap();
     assert_eq!(written["summary"]["total"], 3);
     assert_eq!(written["summary"]["completed"], 1);
-    assert_eq!(written["summary"]["in_progress"], 1);
+    assert_eq!(written["summary"]["inProgress"], 1);
     assert_eq!(written["summary"]["pending"], 1);
-
-    let read_back = workspace::execute(&task, "todo_read", &json!({}))
-        .await
-        .unwrap();
-    assert_eq!(read_back["todos"].as_array().unwrap().len(), 3);
+    assert!(
+        workspace::execute(&task, "todo_read", &json!({}))
+            .await
+            .is_err()
+    );
 
     let cli_items = workspace::todos_for_run(&task.run_id);
     let expected_items = vec![
@@ -477,7 +477,7 @@ async fn git_status_and_session_todo_tools_work_without_approval_friction() {
         TodoItem {
             id: "2".into(),
             content: "Apply unified patch".into(),
-            status: "in_progress".into(),
+            status: "inProgress".into(),
         },
         TodoItem {
             id: "3".into(),
@@ -487,7 +487,7 @@ async fn git_status_and_session_todo_tools_work_without_approval_friction() {
     ];
     assert_eq!(cli_items, expected_items);
 
-    // 4. Simulate cross-process restart: clear in-memory RUN_TODOS cache and recover from task.messages!
+    // 4. Simulate cross-process restart: recover from history, including a legacy todo_write call
     task.messages = coda::messages::from_legacy_values(&[
         json!({"role": "user", "content": "track tasks"}),
         json!({
@@ -534,11 +534,4 @@ async fn git_status_and_session_todo_tools_work_without_approval_friction() {
     assert_eq!(workspace::todos_for_run(&task.run_id), expected_items);
 
     workspace::clear_todo_cache_for_run(&task.run_id);
-    let read_after_clear = workspace::execute(&task, "todo_read", &json!({}))
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_value::<Vec<TodoItem>>(read_after_clear["todos"].clone()).unwrap(),
-        expected_items
-    );
 }

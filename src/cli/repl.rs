@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod goal;
+
 const WORKBENCH_MAX_ROUNDS: usize = 48;
 
 async fn resolve_workbench_project(
@@ -463,25 +465,26 @@ fn summarize_tool_start(engine: &Engine, task_id: &str, name: &str, data: &Value
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
     };
     if let Some(parsed) = args_val {
+        let (name, parsed) = coda::workspace::canonical_call(name, &parsed);
         match name {
-            "read_file" => {
+            "read" => {
                 if let Some(p) = parsed["path"].as_str() {
-                    let start = parsed.get("start_line").and_then(Value::as_u64);
-                    let end = parsed.get("end_line").and_then(Value::as_u64);
-                    return match (start, end) {
-                        (Some(s), Some(e)) => format!("{p}:{s}-{e}"),
+                    let offset = parsed.get("offset").and_then(Value::as_u64);
+                    let limit = parsed.get("limit").and_then(Value::as_u64);
+                    return match (offset, limit) {
+                        (Some(s), Some(n)) => format!("{p}:{s}-{}", s + n.saturating_sub(1)),
                         (Some(s), None) => format!("{p}:{s}-"),
-                        (None, Some(e)) => format!("{p}:1-{e}"),
+                        (None, Some(n)) => format!("{p}:1-{n}"),
                         (None, None) => p.to_owned(),
                     };
                 }
             }
-            "write_file" | "edit_file" | "list_files" => {
+            "write" | "edit" | "ls" => {
                 if let Some(p) = parsed["path"].as_str() {
                     return p.to_owned();
                 }
             }
-            "glob_files" => {
+            "glob" => {
                 if let Some(pat) = parsed["pattern"].as_str() {
                     if let Some(sub) = parsed["path"]
                         .as_str()
@@ -492,21 +495,21 @@ fn summarize_tool_start(engine: &Engine, task_id: &str, name: &str, data: &Value
                     return pat.to_owned();
                 }
             }
-            "search_files" => {
-                if let Some(q) = parsed["query"].as_str() {
-                    if let Some(glob) = parsed["file_pattern"].as_str().filter(|g| !g.is_empty()) {
+            "grep" => {
+                if let Some(q) = parsed["pattern"].as_str() {
+                    if let Some(glob) = parsed["include"].as_str().filter(|g| !g.is_empty()) {
                         return format!("{q:?} ({glob})");
                     }
                     return format!("{q:?}");
                 }
             }
-            "run_command" => {
+            "bash" => {
                 if let Some(cmd) = parsed["command"].as_str() {
                     let one_line = cmd.trim().replace('\n', "; ");
                     return one_line.chars().take(90).collect();
                 }
             }
-            "git_status" => {
+            "gitStatus" => {
                 if let Some(p) = parsed["path"]
                     .as_str()
                     .filter(|p| !p.is_empty() && *p != ".")
@@ -515,36 +518,26 @@ fn summarize_tool_start(engine: &Engine, task_id: &str, name: &str, data: &Value
                 }
                 return String::new();
             }
-            "todo_write" => {
-                if let Some(items) = parsed
-                    .get("todos")
-                    .or_else(|| parsed.get("items"))
-                    .and_then(Value::as_array)
-                {
+            "todoPlan" => {
+                if let Some(items) = parsed["items"].as_array() {
                     let total = items.len();
-                    let completed = items
-                        .iter()
-                        .filter(|i| i["status"].as_str() == Some("completed"))
-                        .count();
-                    let in_progress = items
-                        .iter()
-                        .filter(|i| i["status"].as_str() == Some("in_progress"))
-                        .count();
+                    let status = |want: &str| {
+                        items
+                            .iter()
+                            .filter(|i| i["status"].as_str() == Some(want))
+                            .count()
+                    };
+                    let (completed, in_progress) = (status("completed"), status("inProgress"));
                     if let Some(active_item) = items
                         .iter()
-                        .find(|i| i["status"].as_str() == Some("in_progress"))
-                        .and_then(|i| {
-                            i["content"]
-                                .as_str()
-                                .or_else(|| i["title"].as_str())
-                                .or_else(|| i["task"].as_str())
-                        })
+                        .find(|i| i["status"].as_str() == Some("inProgress"))
+                        .and_then(|i| i["content"].as_str())
                     {
                         let short: String = active_item.trim().chars().take(48).collect();
                         return format!("{completed}/{total} done · active: {short}");
                     }
                     return format!(
-                        "{total} items ({completed} completed, {in_progress} in_progress)"
+                        "{total} items ({completed} completed, {in_progress} in progress)"
                     );
                 }
             }
@@ -629,8 +622,10 @@ fn display_approval_preview(engine: &Engine, record: &coda::approval::ApprovalRe
         .and_then(|c| serde_json::from_str::<Value>(&c.arguments).ok())
         .or_else(|| serde_json::from_str::<Value>(&record.preview).ok());
 
-    if matches!(record.tool_name.as_str(), "write_file" | "edit_file")
-        && let Some(args) = &raw_args
+    if matches!(
+        coda::tool_results::canonical_tool_name(&record.tool_name),
+        "write" | "edit"
+    ) && let Some(args) = &raw_args
         && let Ok((_, before_bytes, after_bytes, rel_path)) = coda::workspace::preview_file_mutation(
             Path::new(&task.workspace),
             &record.tool_name,
@@ -654,13 +649,13 @@ fn display_approval_preview(engine: &Engine, record: &coda::approval::ApprovalRe
         return;
     }
 
-    if record.tool_name == "run_command" {
+    if coda::tool_results::is_bash(&record.tool_name) {
         let cmd = raw_args
             .as_ref()
             .and_then(|a| a["command"].as_str())
             .unwrap_or(&record.preview);
-        let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
-        eprintln!("\n\x1b[1;33m● run_command\x1b[0m ({shell}):\n  \x1b[1m{cmd}\x1b[0m");
+        let shell = coda::workspace::shell_name();
+        eprintln!("\n\x1b[1;33m● bash\x1b[0m ({shell}):\n  \x1b[1m{cmd}\x1b[0m");
         return;
     }
 
@@ -776,6 +771,8 @@ async fn prompt_inline_approval(auto_approve: &mut AutoApproval) -> bool {
 struct TurnPrompt<'a> {
     question: &'a str,
     piped: Option<&'a str>,
+    /// Host text sent after the user's words, never expanded for `@` mentions.
+    reminder: Option<&'a str>,
 }
 
 impl<'a> From<&'a str> for TurnPrompt<'a> {
@@ -783,6 +780,7 @@ impl<'a> From<&'a str> for TurnPrompt<'a> {
         Self {
             question,
             piped: None,
+            reminder: None,
         }
     }
 }
@@ -798,10 +796,15 @@ impl TurnPrompt<'_> {
 
     fn expanded(&self, root: &Path, json_output: bool) -> String {
         let question = expand_context_mentions(root, self.question, json_output);
-        match self.piped {
+        let text = match self.piped {
             Some(data) if self.question.is_empty() => data.to_owned(),
             Some(data) => format!("<stdin>\n{data}\n</stdin>\n\n{question}"),
             None => question,
+        };
+        match self.reminder {
+            Some(reminder) if text.is_empty() => reminder.to_owned(),
+            Some(reminder) => format!("{text}\n\n{reminder}"),
+            None => text,
         }
     }
 }
@@ -1073,7 +1076,7 @@ async fn execute_turn_and_stream<'a>(
                     } else {
                         prompt_inline_approval(auto_approve).await
                     };
-                    let ack_net = approve && record.tool_name == "run_command";
+                    let ack_net = approve && coda::tool_results::is_bash(&record.tool_name);
                     let _ = engine.decide_approval_with_network_ack(
                         &record.id,
                         approve,
@@ -1439,6 +1442,21 @@ pub(super) async fn run_chat(
                         session_state = None;
                         println!("\x1b[32m✓ 已重置上下文；下一条消息将开启全新会话。\x1b[0m");
                     }
+                    "goal" => {
+                        if let Err(error) = goal::slash(
+                            &engine,
+                            &project,
+                            &route,
+                            &mut session_state,
+                            &mut auto_approve,
+                            json_output,
+                            arg_str,
+                        )
+                        .await
+                        {
+                            error.print(json_output);
+                        }
+                    }
                     "jobs" => {
                         let Some(active) = &session_state else {
                             eprintln!("请先开启会话或用 /resume 选择会话。");
@@ -1580,14 +1598,14 @@ pub(super) async fn run_chat(
                                             .count();
                                         let in_progress = items
                                             .iter()
-                                            .filter(|i| i.status == "in_progress")
+                                            .filter(|i| i.status == "inProgress")
                                             .count();
                                         let pending = items
                                             .iter()
                                             .filter(|i| i.status == "pending")
                                             .count();
                                         println!(
-                                            "\x1b[1mSession Todos\x1b[0m ({} total: \x1b[32m{} completed\x1b[0m, \x1b[36m{} in_progress\x1b[0m, {} pending):",
+                                            "\x1b[1mSession Todos\x1b[0m ({} total: \x1b[32m{} completed\x1b[0m, \x1b[36m{} in progress\x1b[0m, {} pending):",
                                             items.len(),
                                             completed,
                                             in_progress,
@@ -1596,7 +1614,8 @@ pub(super) async fn run_chat(
                                         for item in &items {
                                             let badge = match item.status.as_str() {
                                                 "completed" => "\x1b[32m[✓]\x1b[0m",
-                                                "in_progress" => "\x1b[36m[▸]\x1b[0m",
+                                                "inProgress" => "\x1b[36m[▸]\x1b[0m",
+                                                "cancelled" => "\x1b[90m[✗]\x1b[0m",
                                                 _ => "\x1b[90m[ ]\x1b[0m",
                                             };
                                             println!(
@@ -2220,6 +2239,7 @@ pub(super) async fn run_ask(
     let prompt = TurnPrompt {
         question: question.trim(),
         piped: piped.as_deref(),
+        reminder: None,
     };
 
     let engine = open_local_engine(instance_lock, &data_dir)?;

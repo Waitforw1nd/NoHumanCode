@@ -70,7 +70,16 @@ fn call(id: &str, name: &str, args: Value) -> Value {
     json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
 }
 fn write_call(id: &str, path: &str, content: &str) -> Value {
-    call(id, "write_file", json!({"path":path,"content":content}))
+    call(id, "write", json!({"path":path,"content":content}))
+}
+/// `bash` runs Git Bash when it is installed and PowerShell otherwise (ADR-020 D5).
+fn shell_command(bash: &str, powershell: &str) -> String {
+    if coda::workspace::shell_name() == "PowerShell" {
+        powershell
+    } else {
+        bash
+    }
+    .to_owned()
 }
 async fn cli(port: u16, cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Output {
     let mut child = Command::new(BIN)
@@ -611,17 +620,22 @@ async fn assert_sealed_resume(h: &Host, run: &str, task: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn empty_database_public_cli_development_restore_and_restart() {
+    let command = shell_command(
+        "test \"$(cat src/a.txt)\" = 'after needle' || exit 7; printf 'once\\n' >> shell-effect.txt",
+        "if ((Get-Content -Raw 'src/a.txt') -ne \"after needle`n\") { exit 7 }; Add-Content -LiteralPath 'shell-effect.txt' -Value 'once' -ErrorAction Stop",
+    );
     let mut h = host(vec![
-        call("read-1", "read_file", json!({"path":"src/a.txt"})),
-        call("list-1", "list_files", json!({"path":"src"})),
-        call("search-1", "search_files", json!({"path":"src","query":"needle"})),
+        call("read-1", "read", json!({"path":"src/a.txt"})),
+        call("list-1", "ls", json!({"path":"src"})),
+        call("search-1", "grep", json!({"path":"src","pattern":"needle"})),
         write_call("deny-1", "src/denied.txt", "denied"),
         write_call("write-1", "src/a.txt", "after needle\n"),
-        call("command-1", "run_command", json!({"command":"if ((Get-Content -Raw 'src/a.txt') -ne \"after needle`n\") { exit 7 }; Add-Content -LiteralPath 'shell-effect.txt' -Value 'once' -ErrorAction Stop"})),
+        call("command-1", "bash", json!({"command":command})),
         json!({"content":"first complete"}),
         json!({"content":"continued after restore"}),
         json!({"content":"continued after restart"}),
-    ]).await;
+    ])
+    .await;
     let route_receipt = h
         .ok(&["host", "config", "operation", "--key", "setup-route"])
         .await;

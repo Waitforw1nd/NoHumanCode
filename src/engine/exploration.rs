@@ -62,7 +62,7 @@ impl Engine {
         args: &Value,
         keys: &secrets::CredentialSet,
     ) -> Result<ExplorationBatch> {
-        let _lease = self.tool_runtime.acquire(task, "read_file", || {
+        let _lease = self.tool_runtime.acquire(task, "read", || {
             self.composition.projects.validate_files_read(task)
         })?;
         let batch = crate::workspace::ParallelExploration::parse(args, Path::new(&task.workspace))?;
@@ -223,7 +223,7 @@ impl Engine {
             return Ok(false);
         };
         let work = async {
-            let _lease = self.tool_runtime.acquire(&task, "read_file", || {
+            let _lease = self.tool_runtime.acquire(&task, "read", || {
                 self.composition.projects.validate_files_read(&task)
             })?;
             let branch = crate::workspace::SearchBranch {

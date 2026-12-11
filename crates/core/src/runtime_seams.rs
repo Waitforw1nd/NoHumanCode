@@ -241,6 +241,12 @@ pub trait TaskRepository: Send + Sync {
     fn save_running_snapshot(&self, task: &Task) -> Result<()>;
     fn save_assistant_message(&self, task: &Task, has_tool_calls: bool) -> Result<()>;
     fn consume_resume_inputs(&self, task: &Task) -> Result<Task>;
+    /// Model requests this turn may make, when the host narrows it for this run only (a
+    /// session-goal round). `None` keeps `task.spec.max_rounds`; the spec itself is never
+    /// changed, so later turns do not inherit the narrower limit.
+    fn round_limit(&self, _task: &Task) -> Option<usize> {
+        None
+    }
 }
 
 /// Seam 3: CredentialSource — credential resolution, slot acquisition, and authorized model completion.

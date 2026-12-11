@@ -293,7 +293,7 @@ async fn anthropic_messages(
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["name"] == "read_file" && t["input_schema"]["type"] == "object")
+            .any(|t| t["name"] == "read" && t["input_schema"]["type"] == "object")
     );
 
     let round = {
@@ -606,7 +606,7 @@ async fn gemini_stream_generate_content(
     assert_eq!(body["generationConfig"]["maxOutputTokens"], 2048);
 
     let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
-    let read_decl = decls.iter().find(|d| d["name"] == "read_file").unwrap();
+    let read_decl = decls.iter().find(|d| d["name"] == "read").unwrap();
     assert!(
         read_decl["parameters"]
             .get("additionalProperties")

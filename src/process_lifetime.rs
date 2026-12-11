@@ -29,6 +29,9 @@ pub(crate) enum OverflowPolicy {
     Terminate,
 }
 
+/// Receives every output chunk from stdout and stderr in arrival order.
+pub(crate) type OutputSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 pub(crate) struct ProcessSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
@@ -39,6 +42,9 @@ pub(crate) struct ProcessSpec {
     pub overflow: OverflowPolicy,
     pub deadline: Instant,
     pub cleanup_budget: Duration,
+    /// Stops the process tree when neither pipe produced output for this long.
+    pub idle_timeout: Option<Duration>,
+    pub on_output: Option<OutputSink>,
 }
 
 impl ProcessSpec {
@@ -61,6 +67,8 @@ impl ProcessSpec {
             overflow,
             deadline,
             cleanup_budget,
+            idle_timeout: None,
+            on_output: None,
         }
     }
 }
@@ -76,6 +84,7 @@ pub(crate) struct Capture {
 pub(crate) enum CompletionReason {
     Exited,
     Deadline,
+    Idle,
     Cancelled,
     OutputLimit,
 }
@@ -93,6 +102,7 @@ pub(crate) struct Settled {
     pub identity: ProcessIdentity,
     pub exit_code: u32,
     pub stdout: Capture,
+    #[allow(dead_code)]
     pub stderr: Capture,
 }
 
@@ -280,6 +290,8 @@ async fn read_pipe<R: AsyncRead + Unpin>(
     limit: usize,
     overflow: OverflowPolicy,
     overflow_signal: CancellationToken,
+    sink: Option<OutputSink>,
+    activity: Arc<Mutex<Instant>>,
 ) -> Capture {
     let mut bytes = Vec::with_capacity(limit.min(8192));
     let mut truncated = false;
@@ -288,6 +300,10 @@ async fn read_pipe<R: AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                *activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                if let Some(sink) = &sink {
+                    sink(&buf[..n]);
+                }
                 let remaining = limit.saturating_sub(bytes.len());
                 if n <= remaining {
                     bytes.extend_from_slice(&buf[..n]);
@@ -305,6 +321,20 @@ async fn read_pipe<R: AsyncRead + Unpin>(
         }
     }
     Capture { bytes, truncated }
+}
+
+/// Resolves once no output arrived for `limit`; never resolves without a limit.
+async fn idle_expired(activity: &Mutex<Instant>, limit: Option<Duration>) {
+    let Some(limit) = limit else {
+        return std::future::pending().await;
+    };
+    loop {
+        let quiet = activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+        if quiet >= limit {
+            return;
+        }
+        tokio::time::sleep(limit - quiet).await;
+    }
 }
 
 async fn collect_pipe(mut reader: tokio::task::JoinHandle<Capture>, budget: Duration) -> Capture {
@@ -442,13 +472,18 @@ async fn execute_process(spec: ProcessSpec, cancel: CancellationToken) -> Outcom
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let overflow_signal = CancellationToken::new();
+    let activity = Arc::new(Mutex::new(Instant::now()));
 
     let out_signal = overflow_signal.clone();
     let stdout_limit = spec.stdout_limit;
     let overflow_policy = spec.overflow;
+    let (out_sink, out_activity) = (spec.on_output.clone(), activity.clone());
     let stdout_task = tokio::spawn(async move {
         match stdout_pipe {
-            Some(pipe) => read_pipe(pipe, stdout_limit, overflow_policy, out_signal).await,
+            Some(pipe) => {
+                let (limit, policy) = (stdout_limit, overflow_policy);
+                read_pipe(pipe, limit, policy, out_signal, out_sink, out_activity).await
+            }
             None => Capture {
                 bytes: Vec::new(),
                 truncated: false,
@@ -458,9 +493,13 @@ async fn execute_process(spec: ProcessSpec, cancel: CancellationToken) -> Outcom
 
     let err_signal = overflow_signal.clone();
     let stderr_limit = spec.stderr_limit;
+    let (err_sink, err_activity) = (spec.on_output.clone(), activity.clone());
     let stderr_task = tokio::spawn(async move {
         match stderr_pipe {
-            Some(pipe) => read_pipe(pipe, stderr_limit, overflow_policy, err_signal).await,
+            Some(pipe) => {
+                let (limit, policy) = (stderr_limit, overflow_policy);
+                read_pipe(pipe, limit, policy, err_signal, err_sink, err_activity).await
+            }
             None => Capture {
                 bytes: Vec::new(),
                 truncated: false,
@@ -479,6 +518,7 @@ async fn execute_process(spec: ProcessSpec, cancel: CancellationToken) -> Outcom
             _ = cancel.cancelled() => CompletionReason::Cancelled,
             _ = overflow_signal.cancelled() => CompletionReason::OutputLimit,
             _ = tokio::time::sleep_until(deadline_instant) => CompletionReason::Deadline,
+            _ = idle_expired(&activity, spec.idle_timeout) => CompletionReason::Idle,
             status = exited => match status {
                 Ok(()) => CompletionReason::Exited,
                 Err(_) => return Outcome::Unknown,
@@ -503,6 +543,9 @@ async fn execute_process(spec: ProcessSpec, cancel: CancellationToken) -> Outcom
                     if !stdout_task.is_finished() || !stderr_task.is_finished() {
                         reason = CompletionReason::Deadline;
                     }
+                }
+                _ = idle_expired(&activity, spec.idle_timeout) => {
+                    reason = CompletionReason::Idle;
                 }
                 _ = async {
                     while !stdout_task.is_finished() || !stderr_task.is_finished() {
@@ -659,6 +702,36 @@ mod tests {
             assert_eq!(result.stdout.bytes, b"started");
             assert!(!result.stdout.truncated && !result.stderr.truncated);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_timeout_stops_a_silent_process_and_streams_both_pipes() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let mut spec = ProcessSpec::new(
+            "/bin/sh".into(),
+            std::env::current_dir().unwrap(),
+            std::env::vars_os().collect(),
+            (0, 0),
+            OverflowPolicy::TruncateAndDrain,
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(2),
+        );
+        spec.idle_timeout = Some(Duration::from_millis(400));
+        spec.on_output = Some(Arc::new(move |chunk: &[u8]| {
+            sink.lock().unwrap().extend_from_slice(chunk);
+        }));
+        spec.args = ["-c", "printf a; sleep 0.1; printf b >&2; sleep 5"]
+            .map(Into::into)
+            .to_vec();
+        let started = Instant::now();
+        let Outcome::Settled(result) = run_direct(spec).await else {
+            panic!("shell did not start");
+        };
+        assert_eq!(result.reason, CompletionReason::Idle);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(&*seen.lock().unwrap(), b"ab");
     }
 
     #[tokio::test]

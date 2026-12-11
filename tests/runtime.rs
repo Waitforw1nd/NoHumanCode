@@ -55,11 +55,13 @@ async fn chat(
     let messages = body["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
     let chunk = if last["content"] == "write-test" {
-        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"write-1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"src/result.txt\",\"content\":\"rust-native-ok\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"write-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"src/result.txt\",\"content\":\"rust-native-ok\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})
     } else if last["content"] == "native-command-test" {
+        // Legacy name and arguments on purpose: a session recorded before ADR-020 still
+        // has to raise, approve and run `run_command` through its `bash` successor.
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"native-command-1","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo 'native-command-ok'\",\"timeout_seconds\":5}"}}]},"finish_reason":"tool_calls"}]})
     } else if last["content"] == "escape-test" {
-        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"write-escape","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"../outside.txt\",\"content\":\"bad\"}"}}]},"finish_reason":"tool_calls"}]})
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"write-escape","type":"function","function":{"name":"write","arguments":"{\"path\":\"../outside.txt\",\"content\":\"bad\"}"}}]},"finish_reason":"tool_calls"}]})
     } else {
         json!({"choices":[{"delta":{"content":"323"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}})
     };
@@ -154,7 +156,7 @@ async fn settled(engine: &Engine, id: &str) -> Run {
 }
 
 async fn approve_pending_write(engine: &Engine, task_id: &str) {
-    approve_pending_tool(engine, task_id, "write_file").await;
+    approve_pending_tool(engine, task_id, "write").await;
 }
 async fn approve_pending_tool(engine: &Engine, task_id: &str, expected_tool: &str) {
     let approval = tokio::time::timeout(Duration::from_secs(5), async {
@@ -179,7 +181,7 @@ async fn approve_pending_tool(engine: &Engine, task_id: &str, expected_tool: &st
             &approval.id,
             true,
             Some("runtime-test"),
-            approval.tool_name == "run_command",
+            coda::tool_results::is_bash(&approval.tool_name),
         )
         .unwrap();
 }
@@ -693,7 +695,7 @@ async fn replace_existing_file_preserves_hardlink_and_command_permission() {
     let result: Value = serde_json::from_str(&results[0].text_content()).unwrap();
     assert_eq!(result["exit_code"], 0);
     assert!(
-        result["stdout"]
+        result["output"]
             .as_str()
             .unwrap()
             .contains("native-command-ok")
@@ -731,8 +733,9 @@ async fn coding_tools_expose_edit_and_glob_and_reject_removed_wasm() {
                 .map(str::to_owned)
         })
         .collect();
-    assert!(names.iter().any(|n| n == "edit_file"));
-    assert!(names.iter().any(|n| n == "glob_files"));
+    assert!(names.iter().any(|n| n == "edit"));
+    assert!(names.iter().any(|n| n == "glob"));
+    assert!(!names.iter().any(|n| n == "edit_file"));
     assert!(!names.iter().any(|n| n == "run_wasm"));
     assert!(
         workspace::execute(&task, "run_wasm", &json!({}))

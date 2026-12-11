@@ -225,10 +225,7 @@ impl ReviewRecovery {
             {
                 return Err(WorkspaceChangeError::Conflict { receipt: None }.into());
             }
-            if !matches!(
-                approval.tool_name.as_str(),
-                "write_file" | "edit_file" | "computer_save_as"
-            ) {
+            if !crate::tool_results::is_file_mutation(&approval.tool_name) {
                 return Err(WorkspaceChangeError::Corrupt.into());
             }
             if !record
@@ -282,8 +279,8 @@ impl ReviewRecovery {
                         "content"
                     };
                     if matches!(
-                        approval.tool_name.as_str(),
-                        "write_file" | "computer_save_as"
+                        crate::tool_results::canonical_tool_name(&approval.tool_name),
+                        "write" | "computer_save_as"
                     ) && secrets::redact_persisted(&args) == args
                         && let Some(content) = args[content_field].as_str()
                         && Some(digest(content.as_bytes())) != record.after_digest

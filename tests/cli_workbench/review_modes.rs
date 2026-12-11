@@ -211,8 +211,8 @@ async fn plan_review_and_act_preserve_session_and_expose_actual_context() {
     assert_eq!(guard.len(), 3, "{stdout}\n{stderr}");
     for (_, r) in &guard[..2] {
         let tools = r["tools"].to_string();
-        assert!(tools.contains("read_file") && tools.contains("todo_write"));
-        for name in ["write_file", "edit_file", "run_command", "mcp__"] {
+        assert!(tools.contains("\"name\":\"read\"") && tools.contains("\"name\":\"todoPlan\""));
+        for name in ["write", "edit", "bash", "mcp__"] {
             assert!(!tools.contains(&format!("\"name\":\"{name}")));
         }
     }
@@ -225,8 +225,8 @@ async fn plan_review_and_act_preserve_session_and_expose_actual_context() {
     let normal = &guard[2].1;
     assert!(normal["messages"].to_string().contains("examine notes"));
     assert!(
-        normal["tools"].to_string().contains("write_file")
-            && normal["tools"].to_string().contains("run_command")
+        normal["tools"].to_string().contains("\"name\":\"write\"")
+            && normal["tools"].to_string().contains("\"name\":\"bash\"")
     );
     server.abort();
 }

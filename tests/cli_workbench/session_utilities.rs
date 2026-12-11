@@ -114,9 +114,9 @@ async fn compact_and_reopen_preserves_latest_fork_todo_receipt() {
         };
         let (delta, finish) = if let Some(name) = todo {
             let args =
-                json!({"todos":[{"id":"one","content":name,"status":"in_progress"}]}).to_string();
+                json!({"items":[{"id":"one","content":name,"status":"inProgress"}]}).to_string();
             (
-                json!({"tool_calls":[{"index":0,"id":uuid::Uuid::new_v4().to_string(),"type":"function","function":{"name":"todo_write","arguments":args}}]}),
+                json!({"tool_calls":[{"index":0,"id":uuid::Uuid::new_v4().to_string(),"type":"function","function":{"name":"todoPlan","arguments":args}}]}),
                 "tool_calls",
             )
         } else {

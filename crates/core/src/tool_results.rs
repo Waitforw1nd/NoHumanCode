@@ -33,6 +33,35 @@ pub fn is_computer(name: &str) -> bool {
     is_computer_read(name) || name == "computer_save_as"
 }
 
+/// ADR-020 renamed the built-in tools. Calls persisted under a legacy name (session history,
+/// pending approvals, checkpoints) stay valid aliases for one release; models only see new names.
+/// `todo_read` has no successor: it was read-only and is never resumed.
+pub fn canonical_tool_name(name: &str) -> &str {
+    match name {
+        "read_file" => "read",
+        "write_file" => "write",
+        "edit_file" => "edit",
+        "list_files" => "ls",
+        "glob_files" => "glob",
+        "search_files" => "grep",
+        "run_command" => "bash",
+        "git_status" => "gitStatus",
+        "todo_write" => "todoPlan",
+        other => other,
+    }
+}
+
+pub fn is_bash(name: &str) -> bool {
+    canonical_tool_name(name) == "bash"
+}
+
+pub fn is_file_mutation(name: &str) -> bool {
+    matches!(
+        canonical_tool_name(name),
+        "write" | "edit" | "computer_save_as"
+    )
+}
+
 pub fn is_exploration(name: &str) -> bool {
     matches!(name, "explore_files" | "explore_parallel")
 }
