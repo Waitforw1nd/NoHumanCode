@@ -29,11 +29,26 @@ impl<'a> Events<'a> {
             Ok(())
         }
     }
+    fn cost(event: &Event) -> usize {
+        serde_json::to_vec(event)
+            .map_or(EVENT_BUDGET, |bytes| bytes.len())
+            .saturating_add(128)
+    }
+    /// Hold space for an event that will be published after the first result.
+    /// Failure leaves the budget unchanged so the first call can run serially.
+    fn reserve_deferred(&self, event: &Event) -> bool {
+        let mut total = self.bytes.lock().expect("event budget poisoned");
+        let next = total.saturating_add(Self::cost(event));
+        if next > EVENT_BUDGET {
+            return false;
+        }
+        *total = next;
+        true
+    }
     fn reserve(&self, event: &Event) -> TurnResult<()> {
         let mut total = self.bytes.lock().expect("event budget poisoned");
         if *total <= EVENT_BUDGET {
-            let len = serde_json::to_vec(event).map_or(EVENT_BUDGET, |bytes| bytes.len());
-            *total = total.saturating_add(len).saturating_add(128);
+            *total = total.saturating_add(Self::cost(event));
         }
         if *total > EVENT_BUDGET {
             Err(Failed("EVENT_LIMIT"))
@@ -300,49 +315,128 @@ impl Turn<'_> {
         mut failure: Option<&'static str>,
         messages: &mut Vec<Message>,
     ) -> TurnResult<()> {
-        for call in calls {
-            self.events.send(Event::ToolCall { call: call.clone() });
+        let opts = self.opts;
+        let mut calls = calls
+            .into_iter()
+            .map(|call| Invocation {
+                session_id: opts.session_id.clone(),
+                run_id: opts.run_id.clone(),
+                call,
+            })
+            .peekable();
+        while let Some(first) = calls.next() {
+            self.events.send(Event::ToolCall {
+                call: first.call.clone(),
+            });
             if self.events.check_budget().is_err() {
                 failure.get_or_insert("EVENT_LIMIT");
             }
-            let invocation = Invocation {
-                session_id: self.opts.session_id.clone(),
-                run_id: self.opts.run_id.clone(),
-                call,
-            };
             let result = if self.cancel.is_cancelled() {
                 Err("ABORTED")
             } else if failure.is_some() {
                 Err("TOOL_NOT_EXECUTED")
+            } else if let Some(second) = calls.peek()
+                && self.engine.tools.can_read_pair(&first, second)
+                && self.events.reserve_deferred(&Event::ToolCall {
+                    call: second.call.clone(),
+                })
+            {
+                self.dispatch_pair(&first, second, &mut failure, messages)
+                    .await?;
+                let _ = calls.next();
+                continue;
             } else {
-                self.invoke(&invocation).await
+                self.invoke(&first).await
             };
-            let result = result.unwrap_or_else(|code| {
-                failure.get_or_insert(code);
-                ToolResult {
-                    content: vec![Content::Text { text: code.into() }],
-                    details: serde_json::Value::Null,
-                    is_error: true,
-                }
-            });
-            let id = invocation.call.id;
-            let message = Message::Tool {
-                call_id: id.clone(),
-                name: invocation.call.name,
-                result: result.clone(),
-            };
-            self.save(&[Entry::Message(message.clone())]).await?;
-            messages.push(message);
-            self.events.send(Event::ToolResult {
-                call_id: id,
-                result,
-            });
+            self.record_result(&first.call, result, &mut failure, messages)
+                .await?;
         }
         running(self.cancel)?;
         self.events.check_budget()?;
         failure.map_or(Ok(()), |code| Err(Failed(code)))
     }
-    async fn invoke(&self, call: &Invocation) -> std::result::Result<ToolResult, &'static str> {
+    async fn record_result(
+        &mut self,
+        call: &ToolCall,
+        result: Result<ToolResult, &'static str>,
+        failure: &mut Option<&'static str>,
+        messages: &mut Vec<Message>,
+    ) -> TurnResult<()> {
+        let result = result.unwrap_or_else(|code| {
+            failure.get_or_insert(code);
+            ToolResult {
+                content: vec![Content::Text { text: code.into() }],
+                details: serde_json::Value::Null,
+                is_error: true,
+            }
+        });
+        let message = Message::Tool {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            result: result.clone(),
+        };
+        self.save(&[Entry::Message(message.clone())]).await?;
+        messages.push(message);
+        self.events.send(Event::ToolResult {
+            call_id: call.id.clone(),
+            result,
+        });
+        Ok(())
+    }
+    async fn dispatch_pair(
+        &mut self,
+        first: &Invocation,
+        second: &Invocation,
+        failure: &mut Option<&'static str>,
+        messages: &mut Vec<Message>,
+    ) -> TurnResult<()> {
+        let tools = &self.engine.tools;
+        let skipped = "TOOL_NOT_EXECUTED";
+        let slots = if let Err(code) = self.review(first).await {
+            [Err(code), Err(skipped)]
+        } else if let Err(code) = self.review(second).await {
+            failure.get_or_insert(code);
+            [Err(skipped), Err(code)]
+        } else {
+            match tools
+                .execute_read_pair(first, second, self.cancel.child_token())
+                .await
+            {
+                Ok(pair) => pair.map(Ok),
+                Err(_) => {
+                    failure.get_or_insert("TOOL_EXECUTION");
+                    [Err(skipped), Err(skipped)]
+                }
+            }
+        };
+        for (index, (call, slot)) in [&first.call, &second.call]
+            .into_iter()
+            .zip(slots)
+            .enumerate()
+        {
+            if index == 1 {
+                // Already charged before either review, even if the first result
+                // exhausted the remaining event budget.
+                let _ = self
+                    .events
+                    .channel
+                    .send(Event::ToolCall { call: call.clone() });
+            }
+            let result = match slot {
+                Ok(finish) => finish.await.map_err(|_| {
+                    failure.get_or_insert("TOOL_EXECUTION");
+                    "TOOL_RESULT_UNKNOWN"
+                }),
+                Err(code) => Err(code),
+            };
+            self.record_result(call, result, failure, messages).await?;
+        }
+        Ok(())
+    }
+    async fn review(&self, call: &Invocation) -> Result<(), &'static str> {
+        if self.cancel.is_cancelled() {
+            return Err("ABORTED");
+        }
         let approved = self
             .engine
             .tools
@@ -355,6 +449,10 @@ impl Turn<'_> {
         if !approved {
             return Err("TOOL_DENIED");
         }
+        Ok(())
+    }
+    async fn invoke(&self, call: &Invocation) -> Result<ToolResult, &'static str> {
+        self.review(call).await?;
         let update = |result| {
             anyhow::ensure!(!self.cancel.is_cancelled(), "cancelled");
             self.events.send(Event::ToolUpdate {

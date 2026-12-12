@@ -111,7 +111,7 @@ flowchart TD
 | 模块 | 职责 |
 | --- | --- |
 | [src/embedded/mod.rs](src/embedded/mod.rs) | 宿主 traits、会话独占、定向取消、显式压缩 |
-| [src/embedded/turn.rs](src/embedded/turn.rs) | 模型循环、流式回调、持久化工具意图、审查与批次收尾 |
+| [src/embedded/turn.rs](src/embedded/turn.rs) | 模型循环、流式回调、持久化工具意图、逐项审查、[相邻只读调用](docs/EMBEDDING.md#相邻只读调用)与顺序收尾 |
 | [src/embedded/turn/prepare.rs](src/embedded/turn/prepare.rs) | 生成预检前的宿主压缩决策、重载分支、刷新工具和交付插话 |
 | [src/embedded/compaction.rs](src/embedded/compaction.rs) | 显式压缩和回合内压缩共用的摘要请求、用量及原子追加 |
 | [src/embedded/media_blocks.rs](src/embedded/media_blocks.rs) | 媒体引用块与 `codacli_core` 块的映射、占位文本、摘要标记、工具结果截断 |

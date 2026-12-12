@@ -3,6 +3,7 @@ use coda::embedded::*;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
+    sync::atomic::{AtomicUsize, Ordering::SeqCst},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -169,6 +170,18 @@ impl ToolHost for Tools {
                 cancel.cancelled().await;
                 bail!("execute interrupted");
             }
+            if invocation.call.id == "prefill" {
+                // Leave room for small calls but less than the first 32 KiB result.
+                let progress = ToolResult {
+                    content: vec![text(&"x".repeat(1024 * 1024 - 512))],
+                    details: Value::Null,
+                    is_error: false,
+                };
+                for _ in 0..64 {
+                    update(progress.clone())?;
+                    tokio::task::yield_now().await;
+                }
+            }
             if invocation.call.id == "flood" {
                 let progress = ToolResult {
                     content: vec![Content::Text {
@@ -198,6 +211,150 @@ impl ToolHost for Tools {
                 details: Value::Null,
                 is_error: invocation.call.id == "reported-error",
             })
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PairTools {
+    serial: Arc<Tools>,
+    store: Arc<Store>,
+    pub(super) active: AtomicUsize,
+    pub(super) peak: AtomicUsize,
+    pub(super) cancelled: Notify,
+    pub(super) cleanup: Notify,
+}
+
+pub(super) fn pair_fixture(ids: &[&str], conflict: Option<WriteKind>) -> (Fixture, Arc<PairTools>) {
+    let calls = ids
+        .iter()
+        .map(|id| {
+            let mut block = call(id);
+            if matches!(*id, "edit" | "prefill")
+                && let Block::ToolCall { call } = &mut block
+            {
+                call.name = "edit".into();
+            }
+            block
+        })
+        .collect();
+    let mut f = Fixture::new(
+        scripted(vec![calls, vec![answer("done")]]),
+        Store {
+            conflict,
+            ..Default::default()
+        },
+    );
+    let tools = Arc::new(PairTools {
+        serial: f.tools.clone(),
+        store: f.store.clone(),
+        ..Default::default()
+    });
+    f.engine = EmbeddedEngine::new(f.transport.clone(), tools.clone(), f.store.clone());
+    (f, tools)
+}
+
+impl ToolHost for PairTools {
+    fn definitions(&self, session: &str, run: &str) -> Result<Vec<ToolDefinition>> {
+        let mut tools = self.serial.definitions(session, run)?;
+        tools.push(ToolDefinition {
+            name: "edit".into(),
+            description: "exclusive write".into(),
+            parameters: Default::default(),
+        });
+        Ok(tools)
+    }
+
+    fn review<'a>(
+        &'a self,
+        call: &'a Invocation,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<bool>> {
+        self.serial.review(call, cancel)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a Invocation,
+        update: &'a (dyn Fn(ToolResult) -> Result<()> + Send + Sync),
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ToolResult>> {
+        assert_eq!(self.active.load(SeqCst), 0);
+        self.serial.execute(call, update, cancel)
+    }
+
+    fn can_read_pair(&self, first: &Invocation, second: &Invocation) -> bool {
+        first.call.name == "lookup" && second.call.name == "lookup"
+    }
+
+    fn execute_read_pair<'a>(
+        &'a self,
+        first: &'a Invocation,
+        second: &'a Invocation,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ReadPair<'a>>> {
+        Box::pin(async move {
+            ensure!(first.call.id != "revoked", "permission changed");
+            let both = &tokio::sync::Barrier::new(2);
+            let fast_done = &Notify::new();
+            let read = |slow: bool| {
+                let token = cancel.clone();
+                async move {
+                    let id = if slow {
+                        &first.call.id
+                    } else {
+                        &second.call.id
+                    };
+                    let active = self.active.fetch_add(1, SeqCst) + 1;
+                    self.peak.fetch_max(active, SeqCst);
+                    both.wait().await;
+                    if first.call.id == "wait-pair" {
+                        self.serial.blocked.notify_one();
+                        token.cancelled().await;
+                        if slow {
+                            self.cancelled.notify_one();
+                            self.cleanup.notified().await;
+                        }
+                    }
+                    if slow {
+                        fast_done.notified().await;
+                    }
+                    self.serial
+                        .actions
+                        .lock()
+                        .unwrap()
+                        .push(format!("read {id}"));
+                    self.active.fetch_sub(1, SeqCst);
+                    if !slow {
+                        fast_done.notify_one();
+                    }
+                    let finish: BoxFuture<'a, Result<ToolResult>> = Box::pin(async move {
+                        assert_eq!(self.active.load(SeqCst), 0);
+                        if !slow {
+                            assert!(matches!(self.store.entries.lock().unwrap().last(),
+                                Some(Entry::Message(Message::Tool { call_id, .. })) if call_id == &first.call.id));
+                        }
+                        self.serial
+                            .actions
+                            .lock()
+                            .unwrap()
+                            .push(format!("finish {id}"));
+                        ensure!(!token.is_cancelled() && id != "broken", "no receipt");
+                        Ok(ToolResult {
+                            content: vec![if id == "large" {
+                                text(&"z".repeat(32 * 1024))
+                            } else {
+                                text(id)
+                            }],
+                            details: Value::Null,
+                            is_error: id == "reported-error",
+                        })
+                    });
+                    finish
+                }
+            };
+            let (a, b) = tokio::join!(read(true), read(false));
+            Ok([a, b])
         })
     }
 }

@@ -18,7 +18,7 @@ mod steering_transactions;
 use anyhow::Result;
 use coda::embedded::*;
 use fixture::*;
-use std::time::Duration;
+use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 
 #[tokio::test]
 async fn injected_model_streams_text_and_persists_conversation() -> Result<()> {
@@ -119,6 +119,247 @@ async fn batch_reviews_calls_and_returns_correlated_results_to_model() -> Result
         })
         .collect();
     assert_eq!(messages, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_pairs_overlap_only_adjacent_reads_and_commit_in_order() -> Result<()> {
+    let ids = ["a", "reported-error", "single", "edit", "b", "c"];
+    let (f, tools) = pair_fixture(&ids, None);
+    let events = collect(f.engine.run(options())?).await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::Done {
+            reason: DoneReason::Completed
+        })
+    ));
+    assert_eq!(tools.peak.load(SeqCst), 2);
+    assert_eq!(
+        f.tools.actions.lock().unwrap().as_slice(),
+        [
+            "review a",
+            "review reported-error",
+            "read reported-error",
+            "read a",
+            "finish a",
+            "finish reported-error",
+            "review single",
+            "execute single",
+            "review edit",
+            "execute edit",
+            "review b",
+            "review c",
+            "read c",
+            "read b",
+            "finish b",
+            "finish c",
+        ]
+    );
+    let mut stream = events
+        .iter()
+        .filter(|event| matches!(event, Event::ToolCall { .. } | Event::ToolResult { .. }));
+    let requests = f.transport.requests.lock().unwrap();
+    let mut messages = requests[1]
+        .messages
+        .iter()
+        .filter(|m| matches!(m, Message::Tool { .. }));
+    for id in ids {
+        assert!(matches!(stream.next(), Some(Event::ToolCall { call }) if call.id == id));
+        let Some(Event::ToolResult { call_id, result }) = stream.next() else {
+            panic!("missing result for {id}")
+        };
+        assert_eq!(call_id, id);
+        assert_eq!(result.is_error, id == "reported-error");
+        assert_eq!(
+            result.content,
+            [text(if matches!(id, "single" | "edit") {
+                "found"
+            } else {
+                id
+            })]
+        );
+        assert!(
+            matches!(messages.next(), Some(Message::Tool { call_id, result: stored, .. }) if call_id == id && stored == result)
+        );
+    }
+    assert!(stream.next().is_none() && messages.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pair_failure_distinguishes_skipped_and_unknown_without_retry() -> Result<()> {
+    let skipped = "TOOL_NOT_EXECUTED";
+    for (a, b, code, expected) in [
+        ("denied", "b", "TOOL_DENIED", ["TOOL_DENIED", skipped]),
+        (
+            "a",
+            "broken-review",
+            "TOOL_REVIEW",
+            [skipped, "TOOL_REVIEW"],
+        ),
+        ("revoked", "b", "TOOL_EXECUTION", [skipped, skipped]),
+        (
+            "broken",
+            "b",
+            "TOOL_EXECUTION",
+            ["TOOL_RESULT_UNKNOWN", "b"],
+        ),
+        (
+            "a",
+            "broken",
+            "TOOL_EXECUTION",
+            ["a", "TOOL_RESULT_UNKNOWN"],
+        ),
+    ] {
+        let (f, tools) = pair_fixture(&[a, b, "later"], None);
+        let events = collect(f.engine.run(options())?).await;
+        assert_failed(&events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Error { code: actual, .. } if actual == code))
+        );
+        let saved = f.store.load("session").await?;
+        let mut results = saved.messages.iter().filter_map(|m| match m {
+            Message::Tool {
+                call_id, result, ..
+            } => Some((call_id, result)),
+            _ => None,
+        });
+        for (id, content) in [(a, expected[0]), (b, expected[1]), ("later", skipped)] {
+            let (actual, result) = results.next().unwrap();
+            assert_eq!(actual, id);
+            assert_eq!(result.content, [text(content)]);
+            assert_eq!(result.is_error, content != id);
+        }
+        assert!(results.next().is_none());
+        let actions = f.tools.actions.lock().unwrap();
+        assert!(
+            !actions
+                .iter()
+                .any(|s| s.contains("later") || s.starts_with("execute"))
+        );
+        let reads = if [a, b].contains(&"broken") { 2 } else { 0 };
+        assert_eq!(tools.peak.load(SeqCst), reads);
+        assert_eq!(
+            actions.iter().filter(|s| s.starts_with("read ")).count(),
+            reads
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pair_append_conflict_drops_second_finalizer_and_later_work() -> Result<()> {
+    let (f, _) = pair_fixture(&["a", "b", "later"], Some(WriteKind::Result));
+    let events = collect(f.engine.run(options())?).await;
+    assert_failed(&events);
+    assert!(!events.iter().any(|e| matches!(e, Event::ToolResult { .. })));
+    assert_eq!(
+        f.tools.actions.lock().unwrap().as_slice(),
+        ["review a", "review b", "read b", "read a", "finish a"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reserved_pair_call_survives_exhaustion_by_first_result() -> Result<()> {
+    let (f, tools) = pair_fixture(&["prefill", "large", "b", "later"], None);
+    let mut rx = f.engine.run(options())?;
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut limit = false;
+    timeout(Duration::from_secs(30), async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                Event::ToolCall { call } => calls.push(call.id),
+                Event::ToolResult { call_id, .. } => results.push(call_id),
+                Event::Error { code, .. } => limit = code == "EVENT_LIMIT",
+                _ => {}
+            }
+        }
+    })
+    .await?;
+    assert!(limit);
+    assert_eq!(tools.peak.load(SeqCst), 2);
+    assert_eq!(calls, ["prefill", "large", "b"]);
+    assert_eq!(results, ["prefill"]);
+    assert!(
+        !f.tools
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("later"))
+    );
+    let saved = f.store.load("session").await?;
+    assert!(
+        matches!(saved.messages.as_slice(), [.., Message::Tool { call_id, result, .. }, Message::Tool { result: skipped, .. }]
+        if call_id == "b" && result.content == [text("b")] && skipped.content == [text("TOOL_NOT_EXECUTED")])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn abort_during_second_review_starts_neither_read() -> Result<()> {
+    let (f, tools) = pair_fixture(&["a", "wait-review", "later"], None);
+    let rx = f.engine.run(options())?;
+    timeout(LIMIT, f.tools.blocked.notified()).await?;
+    timeout(LIMIT, f.engine.abort("session", "run")).await?;
+    assert_aborted(&collect(rx).await);
+    assert_eq!(tools.peak.load(SeqCst), 0);
+    assert_eq!(
+        f.tools.actions.lock().unwrap().as_slice(),
+        ["review a", "review wait-review"]
+    );
+    let saved = f.store.load("session").await?;
+    assert!(
+        matches!(saved.messages.as_slice(), [.., Message::Tool { result: first, .. }, Message::Tool { result: second, .. }, Message::Tool { .. }, Message::Aborted { .. }]
+        if first.content == [text("TOOL_NOT_EXECUTED")] && second.content == [text("ABORTED")])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn abort_waits_for_both_reads_and_closes_every_id() -> Result<()> {
+    let (f, tools) = pair_fixture(&["wait-pair", "b", "later"], None);
+    let rx = f.engine.run(options())?;
+    timeout(LIMIT, f.tools.blocked.notified()).await?;
+    let engine = f.engine.clone();
+    let abort = tokio::spawn(async move { engine.abort("session", "run").await });
+    timeout(LIMIT, tools.cancelled.notified()).await?;
+    assert!(!abort.is_finished());
+    tools.cleanup.notify_one();
+    timeout(LIMIT, abort).await??;
+    assert_eq!(tools.active.load(SeqCst), 0);
+    assert_aborted(&collect(rx).await);
+    let saved = f.store.load("session").await?;
+    let ids: Vec<_> = saved
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Tool {
+                call_id, result, ..
+            } => Some((call_id.as_str(), result.content.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("wait-pair", vec![text("TOOL_RESULT_UNKNOWN")]),
+            ("b", vec![text("TOOL_RESULT_UNKNOWN")]),
+            ("later", vec![text("ABORTED")]),
+        ]
+    );
+    assert!(
+        !f.tools
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("later"))
+    );
     Ok(())
 }
 

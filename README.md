@@ -217,6 +217,8 @@ swift -suppress-warnings tests/macos-keychain.swift
 cargo test --locked --no-default-features --test embedded_kernel
 ```
 
+嵌入宿主的工具调用默认串行。宿主可按[相邻只读调用契约](docs/EMBEDDING.md#相邻只读调用)允许两项独立读取同时进行。内核保持审批、回执与事件的原始顺序。
+
 Android arm64 交叉构建使用 Rust target `aarch64-linux-android` 和 NDK LLVM。以下示例使用 API 24 和 macOS 上 NDK 提供的 host 目录，`ANDROID_NDK_HOME` 指向已安装的 NDK 版本目录：
 
 ```sh

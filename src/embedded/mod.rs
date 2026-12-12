@@ -41,6 +41,10 @@ pub trait ModelTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<ModelReply>>;
 }
 
+/// Ordered finalizers for two completed reads. Neither future may start a read.
+/// A failed history append can drop the second finalizer without polling it.
+pub type ReadPair<'a> = [BoxFuture<'a, Result<ToolResult>>; 2];
+
 pub trait ToolHost: Send + Sync {
     fn definitions(&self, session_id: &str, run_id: &str) -> Result<Vec<ToolDefinition>>;
     fn review<'a>(
@@ -56,6 +60,24 @@ pub trait ToolHost: Send + Sync {
         update: &'a (dyn Fn(ToolResult) -> Result<()> + Send + Sync),
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<ToolResult>>;
+
+    /// Pure opt-in for independent, non-interactive reads with no progress events.
+    /// Each call still goes through review in order.
+    fn can_read_pair(&self, _first: &Invocation, _second: &Invocation) -> bool {
+        false
+    }
+
+    /// Revalidate both permits, then run only the reads concurrently. Stop and join
+    /// all work on cancellation. An outer error guarantees neither read was started.
+    /// Once dispatched, report failures per slot using the same contract as execute.
+    fn execute_read_pair<'a>(
+        &'a self,
+        _first: &'a Invocation,
+        _second: &'a Invocation,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ReadPair<'a>>> {
+        Box::pin(async { anyhow::bail!("read pairs disabled") })
+    }
 }
 
 pub trait SessionStore: Send + Sync {
