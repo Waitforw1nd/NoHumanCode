@@ -328,33 +328,36 @@ impl ToolHost for PairTools {
                     if !slow {
                         fast_done.notify_one();
                     }
-                    let finish: BoxFuture<'a, Result<ToolResult>> = Box::pin(async move {
-                        assert_eq!(self.active.load(SeqCst), 0);
-                        if !slow {
-                            assert!(matches!(self.store.entries.lock().unwrap().last(),
-                                Some(Entry::Message(Message::Tool { call_id, .. })) if call_id == &first.call.id));
-                        }
-                        self.serial
-                            .actions
-                            .lock()
-                            .unwrap()
-                            .push(format!("finish {id}"));
-                        ensure!(!token.is_cancelled() && id != "broken", "no receipt");
-                        Ok(ToolResult {
-                            content: vec![if id == "large" {
-                                text(&"z".repeat(32 * 1024))
-                            } else {
-                                text(id)
-                            }],
-                            details: Value::Null,
-                            is_error: id == "reported-error",
-                        })
-                    });
-                    finish
                 }
             };
-            let (a, b) = tokio::join!(read(true), read(false));
-            Ok([a, b])
+            tokio::join!(read(true), read(false));
+            let finish = |call: &'a Invocation| -> BoxFuture<'a, Result<ToolResult>> {
+                let token = cancel.clone();
+                Box::pin(async move {
+                    let id = &call.call.id;
+                    assert_eq!(self.active.load(SeqCst), 0);
+                    if id == &second.call.id {
+                        assert!(matches!(self.store.entries.lock().unwrap().last(),
+                                Some(Entry::Message(Message::Tool { call_id, .. })) if call_id == &first.call.id));
+                    }
+                    self.serial
+                        .actions
+                        .lock()
+                        .unwrap()
+                        .push(format!("finish {id}"));
+                    ensure!(!token.is_cancelled() && id != "broken", "no receipt");
+                    Ok(ToolResult {
+                        content: vec![if id == "large" {
+                            text(&"z".repeat(32 * 1024))
+                        } else {
+                            text(id)
+                        }],
+                        details: Value::Null,
+                        is_error: id == "reported-error",
+                    })
+                })
+            };
+            Ok([finish(first), finish(second)])
         })
     }
 }
